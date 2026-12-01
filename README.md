@@ -60,5 +60,6 @@ under their nickname in the dock with an unread marker.
 - Drag windows by their title bars. Resize the console and channel windows
   from their lower-right corners, or double-click a title to maximize or
   restore. Use the dock to raise or reopen a window.
+  ![Alt text](divirc.png?raw=true "Demo")
 - **F1** opens controls, **F9** resets the window arrangement,
   **Alt+Enter** toggles fullscreen, and **Escape** quits.
