@@ -340,8 +340,9 @@ static gpointer worker(gpointer data)
     g_socket_client_set_timeout(client, 15);
     g_socket_client_set_tls(client, TRUE);
     /* GIO verifies the certificate chain and the hostname using the system trust store. */
-    GSocketConnection *connection = g_socket_client_connect_to_host(
-        client, session->host, session->port, session->cancel, &error);
+    GSocketConnectable *address = g_network_address_new(session->host, session->port);
+    GSocketConnection *connection = g_socket_client_connect(client, address, session->cancel, &error);
+    g_object_unref(address);
     if (connection) {
         run_session(session, connection, &error);
         g_object_unref(connection);

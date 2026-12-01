@@ -3,6 +3,7 @@
 #include "irc.h"
 #include "utf8.h"
 
+#include <gio/gio.h>
 #include <time.h>
 #include "div_icons.h"
 
@@ -31,7 +32,8 @@ static const struct {
     {"Libera.Chat", "irc.libera.chat", 6697},
     {"OFTC", "irc.oftc.net", 6697}
 };
-enum { NETWORKS = sizeof networks / sizeof networks[0] };
+enum { CUSTOM_NETWORK = sizeof networks / sizeof networks[0], NETWORKS };
+enum { SERVER_NO_FIELD, SERVER_NICK, SERVER_HOST, SERVER_PORT };
 static const SDL_Point resolutions[] = {{800, 600}, {960, 600}, {1024, 768}, {1280, 720},
                                         {1280, 800}, {1600, 900}, {1920, 1080}};
 enum { DEFAULT_PRESET = 1 };
@@ -39,7 +41,8 @@ static int display_preset = DEFAULT_PRESET, requested_preset = -1;
 static const char *link_labels[] = {"OFFLINE", "CONNECTING", "REGISTERING", "CONNECTED", "CLOSING", "FAILED"};
 static IrcSession *session;
 static LinkState link_state;
-static int selected_network, editing_nick;
+static int selected_network, server_field;
+static char custom_host[254], custom_port[6] = "6697";
 static char confirmed_nick[IRC_EVENT_TEXT];
 static char nickname[IRC_NICK_MAX + 1];
 static char link_detail[IRC_EVENT_TEXT] = "Choose a network, then enter your nickname.";
@@ -103,6 +106,21 @@ static Conversation rooms[CONVERSATIONS] = {
 };
 
 static int active = STATUS;
+typedef struct {
+    size_t caret, first;
+} InputPosition;
+
+typedef struct {
+    char *value;
+    size_t capacity;
+    InputPosition *position;
+} InputField;
+
+static InputPosition server_positions[SERVER_PORT + 1] = {
+    [SERVER_PORT] = {.caret = sizeof "6697" - 1}
+};
+static InputPosition filter_position, draft_positions[CONVERSATIONS];
+static Uint32 last_input_change;
 static char drafts[CONVERSATIONS][LINE_BYTES];
 static byte indexed[UI_MAX_WIDTH * UI_MAX_HEIGHT];
 static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
@@ -110,7 +128,7 @@ static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
 static const SDL_Rect defaults[WINDOWS] = {
     [STATUS] = {239, 55, 609, 409}, [CHANNELS] = {142, 64, 614, 457},
     [CLOCK] = {0, 6, 111, 21}, [MENU] = {18, 39, 200, 195},
-    [HELP] = {263, 115, 425, 292}, [SERVERS] = {172, 81, 454, 337},
+    [HELP] = {263, 115, 425, 292}, [SERVERS] = {172, 67, 454, 405},
     [DISPLAY] = {215, 72, 254, 228}
 };
 static const char *titles[WINDOWS] = {
@@ -164,7 +182,8 @@ static void reset_layout(void)
     memmove(stack, stack + 1, (WINDOWS - 1) * sizeof stack[0]);
     stack[WINDOWS - 1] = STATUS;
     active = STATUS;
-    editing_nick = editing_channel = 0;
+    server_field = SERVER_NO_FIELD;
+    editing_channel = 0;
     for (int id = 0; id < CONVERSATIONS; id++) rooms[id].scroll = 0;
     composer_focus = 1;
     gesture.id = pressed_id = -1;
@@ -231,14 +250,14 @@ static void raise_pane(int id, int animate)
         rooms[id].unread = 0;
     }
     composer_focus = id < CONVERSATIONS;
-    if (id != SERVERS) editing_nick = 0;
+    if (id != SERVERS) server_field = SERVER_NO_FIELD;
     if (id != CHANNELS) editing_channel = 0;
 }
 
 static void hide_pane(int id)
 {
     panes[id].visible = panes[id].animating = 0;
-    if (id == SERVERS) editing_nick = 0;
+    if (id == SERVERS) server_field = SERVER_NO_FIELD;
     if (id == CHANNELS) editing_channel = 0;
     if (id != active) return;
     composer_focus = 0;
@@ -385,13 +404,91 @@ static void set_link(LinkState state, const char *detail)
     status_line(summary);
 }
 
+static const char *network_name(int index)
+{
+    return index == CUSTOM_NETWORK ? "Custom" : networks[index].name;
+}
+
+static int valid_host(const char *host)
+{
+    if (g_hostname_is_ip_address(host)) return 1;
+    size_t label = 0;
+    for (const char *p = host; ; p++) {
+        if (!*p || *p == '.') {
+            if (!label || p[-1] == '-') return 0;
+            if (!*p) return 1;
+            label = 0;
+        } else {
+            if ((!g_ascii_isalnum(*p) && *p != '-') || (!label && *p == '-') || ++label > 63)
+                return 0;
+        }
+    }
+}
+
+static uint16_t parse_port(const char *text)
+{
+    unsigned value = 0;
+    for (const char *p = text; *p; p++) {
+        if (!g_ascii_isdigit(*p)) return 0;
+        value = value * 10 + (unsigned)(*p - '0');
+        if (value > 65535) return 0;
+    }
+    return (uint16_t)value;
+}
+
+static char *custom_settings_path(void)
+{
+    char *directory = SDL_GetPrefPath("DivIRC", "DivIRC");
+    char *file = directory ? g_build_filename(directory, "custom-server.ini", NULL) : NULL;
+    SDL_free(directory);
+    return file;
+}
+
+static void load_custom_server(void)
+{
+    char *file = custom_settings_path();
+    if (!file) return;
+    GKeyFile *settings = g_key_file_new();
+    if (g_key_file_load_from_file(settings, file, G_KEY_FILE_NONE, NULL)) {
+        char *host = g_key_file_get_string(settings, "Server", "Host", NULL);
+        int port = g_key_file_get_integer(settings, "Server", "Port", NULL);
+        if (host && strlen(host) < sizeof custom_host && valid_host(host) && port > 0 && port <= 65535) {
+            SDL_strlcpy(custom_host, host, sizeof custom_host);
+            SDL_snprintf(custom_port, sizeof custom_port, "%d", port);
+            server_positions[SERVER_HOST] = (InputPosition){.caret = strlen(custom_host)};
+            server_positions[SERVER_PORT] = (InputPosition){.caret = strlen(custom_port)};
+        }
+        g_free(host);
+    }
+    g_key_file_unref(settings);
+    g_free(file);
+}
+
+static int save_custom_server(const char *host, uint16_t port)
+{
+    char *file = custom_settings_path();
+    if (!file) return 0;
+    GKeyFile *settings = g_key_file_new();
+    g_key_file_set_string(settings, "Server", "Host", host);
+    g_key_file_set_integer(settings, "Server", "Port", port);
+    int saved = g_key_file_save_to_file(settings, file, NULL);
+    g_key_file_unref(settings);
+    g_free(file);
+    return saved;
+}
+
+static void format_endpoint(char *out, size_t size, const char *host, uint16_t port)
+{
+    SDL_snprintf(out, size, strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, (unsigned)port);
+}
+
 static void select_network(int index)
 {
     if (session || selected_network == index) return;
     selected_network = index;
     if (link_state == FAILED) {
         link_state = OFFLINE;
-        snprintf(link_detail, sizeof link_detail, "Ready to connect to %s.", networks[index].name);
+        snprintf(link_detail, sizeof link_detail, "Ready to connect to %s.", network_name(index));
     }
 }
 
@@ -406,19 +503,34 @@ static void connection_action(void)
     }
     if (!irc_valid_nick(nickname)) {
         set_link(FAILED, "Enter a valid IRC nickname.");
-        editing_nick = 1;
+        server_field = SERVER_NICK;
         return;
     }
-    session = irc_start(networks[selected_network].host, networks[selected_network].port, nickname);
+    int custom = selected_network == CUSTOM_NETWORK;
+    const char *host = custom ? custom_host : networks[selected_network].host;
+    uint16_t port = custom ? parse_port(custom_port) : networks[selected_network].port;
+    if (custom && !valid_host(host)) {
+        set_link(FAILED, "Enter a hostname or IP address without a port.");
+        server_field = SERVER_HOST;
+        return;
+    }
+    if (!port) {
+        set_link(FAILED, "Enter a TLS port from 1 to 65535.");
+        server_field = SERVER_PORT;
+        return;
+    }
+    session = irc_start(host, port, nickname);
     if (!session) {
         set_link(FAILED, "Could not start the network worker.");
         return;
     }
-    editing_nick = 0;
-    char detail[100];
-    snprintf(detail, sizeof detail, "Connecting to %s:%u...",
-             networks[selected_network].host, networks[selected_network].port);
+    server_field = SERVER_NO_FIELD;
+    char address[270], detail[300];
+    format_endpoint(address, sizeof address, host, port);
+    snprintf(detail, sizeof detail, "Connecting to %s...", address);
     set_link(CONNECTING, detail);
+    if (custom && !save_custom_server(host, port))
+        status_line("* Could not save the custom server for next time.");
 }
 
 static void open_console(void)
@@ -497,6 +609,7 @@ static void forget_room(int id)
     SDL_free(rooms[id].members);
     rooms[id] = (Conversation){0};
     drafts[id][0] = '\0';
+    draft_positions[id] = (InputPosition){0};
     if (active == id) open_console();
 }
 
@@ -797,7 +910,45 @@ static SDL_Rect network_row(SDL_Rect r, int index)
 
 static SDL_Rect nick_field(SDL_Rect r)
 {
-    return (SDL_Rect){r.x + 124, r.y + 185, r.w - 138, 25};
+    return (SDL_Rect){r.x + 124, r.y + 214, r.w - 138, 25};
+}
+
+static SDL_Rect host_field(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + 59, r.y + 248, r.w - 183, 25};
+}
+
+static SDL_Rect port_field(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + r.w - 72, r.y + 248, 58, 25};
+}
+
+static void draw_input_value(int x, int y, int width, const char *value, const char *placeholder,
+                             InputPosition *position, int focused, byte color)
+{
+    size_t length = strlen(value);
+    size_t columns = (size_t)width / FONT_WIDTH;
+    size_t caret = SDL_min(position->caret, length);
+    size_t first = SDL_min(position->first, caret);
+    size_t total = utf8_count(value, length);
+    if (total <= columns) first = 0;
+    size_t visible = utf8_count(value + first, caret - first);
+    if (visible > columns) {
+        first += utf8_offset(value + first, caret - first, visible - columns);
+        visible = columns;
+    }
+    position->first = first;
+    text(x, y, length ? value + first : placeholder, length ? color : c3, width);
+    if (focused && (SDL_GetTicks() - last_input_change) % 1000 < 500)
+        box(AMBER, x + FONT_WIDTH * (int)visible, y, 1, FONT_HEIGHT);
+}
+
+static void server_input(SDL_Rect field, const char *value, const char *placeholder, int id)
+{
+    int focused = server_field == id;
+    bevel(field, WELL, SHADOW, focused ? BLUE : c2);
+    draw_input_value(field.x + 8, field.y + 7, field.w - 16, value, placeholder,
+                     &server_positions[id], focused && !session, session ? c3 : c4);
 }
 
 static SDL_Rect server_action(SDL_Rect r)
@@ -827,21 +978,31 @@ static void draw_directory(SDL_Rect r)
         int hover = hot && !session && SDL_PointInRect(&pointer, &row);
         bevel(row, selected || hover ? SELECTED : WELL, selected ? BLUE : c2, SHADOW);
         text(row.x + 8, row.y + 7, selected ? ">" : "+", selected ? AMBER : c2, 8);
-        text(row.x + 23, row.y + 7, networks[i].name, selected || hover ? WHITE : c4, 104);
-        char address[40];
-        snprintf(address, sizeof address, "%s:%u", networks[i].host, networks[i].port);
+        text(row.x + 23, row.y + 7, network_name(i), selected || hover ? WHITE : c4, 104);
+        char address[270];
+        if (i == CUSTOM_NETWORK && !*custom_host)
+            SDL_strlcpy(address, "Enter your own endpoint", sizeof address);
+        else if (i == CUSTOM_NETWORK)
+            format_endpoint(address, sizeof address, custom_host, parse_port(custom_port));
+        else
+            format_endpoint(address, sizeof address, networks[i].host, networks[i].port);
         text(row.x + 134, row.y + 7, address, selected ? BLUE : c3, row.w - 144);
     }
 
     SDL_Rect field = nick_field(r);
     text(r.x + 14, field.y + 7, "Nickname", c4, 100);
-    bevel(field, WELL, SHADOW, editing_nick ? BLUE : c2);
-    text(field.x + 8, field.y + 7, *nickname ? nickname : "Required before connecting",
-         session || !*nickname ? c3 : c4, field.w - 16);
-    if (editing_nick && !session && (SDL_GetTicks() / 500) % 2 == 0)
-        box(AMBER, field.x + 8 + FONT_WIDTH * (int)strlen(nickname), field.y + 7, 1, FONT_HEIGHT);
+    server_input(field, nickname, "Required before connecting", SERVER_NICK);
+    if (selected_network == CUSTOM_NETWORK) {
+        SDL_Rect host = host_field(r), port = port_field(r);
+        text(r.x + 14, host.y + 7, "Host", c4, 40);
+        text(port.x - 42, port.y + 7, "Port", c4, 40);
+        server_input(host, custom_host, "irc.example.net", SERVER_HOST);
+        server_input(port, custom_port, "", SERVER_PORT);
+    } else {
+        text(r.x + 14, r.y + 255, "TLS checks the certificate and hostname", c3, r.w - 28);
+    }
 
-    SDL_Rect meter = {r.x + 14, r.y + 224, r.w - 28, 55};
+    SDL_Rect meter = {r.x + 14, r.y + 292, r.w - 28, 55};
     bevel(meter, WELL, SHADOW, c2);
     box(link_color(), meter.x + 10, meter.y + 13, 5, 5);
     text(meter.x + 23, meter.y + 10, link_labels[link_state], link_color(), meter.w - 33);
@@ -905,8 +1066,10 @@ static void submit_console(char *draft)
             else if (msg) {
                 const char *message = args + nick_length;
                 while (*message == ' ') message++;
-                if (*message && !send_chat(id, message))
+                if (*message && !send_chat(id, message)) {
                     SDL_strlcpy(drafts[id], message, sizeof drafts[id]);
+                    draft_positions[id] = (InputPosition){.caret = strlen(drafts[id])};
+                }
             }
         }
     } else if (!nick && !whois) {
@@ -936,6 +1099,7 @@ static void submit(int id)
     if (!*draft) return;
     if (id == STATUS) {
         submit_console(draft);
+        if (!*draft) draft_positions[id] = (InputPosition){0};
         return;
     }
     if (!SDL_strcasecmp(draft, "/part")) {
@@ -945,6 +1109,7 @@ static void submit(int id)
     }
     room->scroll = 0;
     *draft = '\0';
+    draft_positions[id] = (InputPosition){0};
 }
 
 static SDL_Rect member_panel(SDL_Rect r)
@@ -1039,7 +1204,7 @@ static void draw_chat(int id, SDL_Rect r)
     if (id == STATUS) {
         char identity[IRC_EVENT_TEXT + 64];
         if (*confirmed_nick)
-            snprintf(identity, sizeof identity, "Nick: %s   |   %s", confirmed_nick, networks[selected_network].name);
+            snprintf(identity, sizeof identity, "Nick: %s   |   %s", confirmed_nick, network_name(selected_network));
         else
             snprintf(identity, sizeof identity, "%s   |   F2 Servers", link_labels[link_state]);
         text(r.x + 14, r.y + 33, identity, link_color(), r.w - 28);
@@ -1075,14 +1240,9 @@ static void draw_chat(int id, SDL_Rect r)
     box(id == active && composer_focus ? BLUE : c2, field.x + 2, field.y + 3, 2, field.h - 6);
     text(field.x + 8, field.y + 7, ">", BLUE, 8);
     int input_x = field.x + 24;
-    size_t input_columns = (size_t)(send.x - input_x - 8) / FONT_WIDTH;
-    size_t length = strlen(drafts[id]), used = utf8_count(drafts[id], length);
-    size_t start = used > input_columns ? used - input_columns : 0;
-    size_t offset = utf8_offset(drafts[id], length, start);
-    const char *input = id == STATUS && !length ? "/list   /nick   /help" : drafts[id] + offset;
-    text(input_x, field.y + 7, input, length || id != STATUS ? c4 : c3, (int)input_columns * FONT_WIDTH);
-    if (id == active && composer_focus && (SDL_GetTicks() / 500) % 2 == 0)
-        box(AMBER, input_x + (int)(used - start) * FONT_WIDTH, field.y + 7, 1, FONT_HEIGHT);
+    draw_input_value(input_x, field.y + 7, send.x - input_x - 8,
+                     drafts[id], id == STATUS ? "/list   /nick   /help" : "",
+                     &draft_positions[id], id == active && composer_focus, c4);
     int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &send);
     draw_button(send, id == STATUS ? "Run" : "Send", hot);
 
@@ -1140,13 +1300,9 @@ static void draw_channel_list(SDL_Rect r)
     SDL_Rect entry = filter_field(r), refresh = refresh_button(r), join = join_button(r);
     int hot = pane_at(pointer) == CHANNELS;
     bevel(entry, WELL, SHADOW, editing_channel ? BLUE : c2);
-    size_t columns = (size_t)(entry.w - 24) / FONT_WIDTH;
-    size_t length = strlen(channel_filter), used = utf8_count(channel_filter, length);
-    size_t offset = utf8_offset(channel_filter, length, used > columns ? used - columns : 0);
-    text(entry.x + 9, entry.y + 7, length ? channel_filter + offset : "Filter or enter #channel",
-         length ? c4 : c3, (int)columns * FONT_WIDTH);
-    if (editing_channel && (SDL_GetTicks() / 500) % 2 == 0)
-        box(AMBER, entry.x + 9 + (int)SDL_min(used, columns) * FONT_WIDTH, entry.y + 7, 1, FONT_HEIGHT);
+    draw_input_value(entry.x + 9, entry.y + 7, entry.w - 24,
+                     channel_filter, "Filter or enter #channel",
+                     &filter_position, editing_channel, c4);
     draw_button(refresh, list_waiting ? "Loading" : "Refresh", hot && SDL_PointInRect(&pointer, &refresh));
     draw_button(join, "Join", hot && SDL_PointInRect(&pointer, &join));
 
@@ -1427,7 +1583,7 @@ static void draw(void)
     draw_button(channels_button, "Channels F4", pane_at(pointer) < 0 && SDL_PointInRect(&pointer, &channels_button));
     draw_button(display_button, "Display F8", pane_at(pointer) < 0 && SDL_PointInRect(&pointer, &display_button));
     box(link_color(), 467, 14, 4, 4);
-    text(481, 11, link_state == OFFLINE ? "IRC" : networks[selected_network].name, c4, 110);
+    text(481, 11, link_state == OFFLINE ? "IRC" : network_name(selected_network), c4, 110);
     text(579, 11, link_labels[link_state], link_color(), SDL_min(104, W - 710));
     for (int i = 0; i < WINDOWS; i++)
         if (panes[stack[i]].visible) draw_pane(stack[i], i, now);
@@ -1494,7 +1650,7 @@ static void click_desktop(SDL_Point point, int clicks)
     if (id < 0) {
         if (SDL_PointInRect(&point, &servers_button)) {
             raise_pane(SERVERS, 1);
-            editing_nick = !session;
+            server_field = session ? SERVER_NO_FIELD : SERVER_NICK;
         } else if (SDL_PointInRect(&point, &channels_button)) open_channels();
         else if (SDL_PointInRect(&point, &display_button)) raise_pane(DISPLAY, 1);
         return;
@@ -1543,11 +1699,20 @@ static void click_desktop(SDL_Point point, int clicks)
         }
     } else if (id == SERVERS) {
         SDL_Rect field = nick_field(r), action = server_action(r), log = log_button(r);
-        editing_nick = !session && SDL_PointInRect(&point, &field);
+        server_field = SERVER_NO_FIELD;
+        SDL_Rect host = host_field(r), port = port_field(r);
+        if (!session && SDL_PointInRect(&point, &field)) server_field = SERVER_NICK;
+        if (!session && selected_network == CUSTOM_NETWORK) {
+            if (SDL_PointInRect(&point, &host)) server_field = SERVER_HOST;
+            if (SDL_PointInRect(&point, &port)) server_field = SERVER_PORT;
+        }
         if (!session) {
             for (int i = 0; i < NETWORKS; i++) {
                 SDL_Rect row = network_row(r, i);
-                if (SDL_PointInRect(&point, &row)) select_network(i);
+                if (SDL_PointInRect(&point, &row)) {
+                    select_network(i);
+                    server_field = i == CUSTOM_NETWORK && !*custom_host ? SERVER_HOST : SERVER_NICK;
+                }
             }
         }
         if (SDL_PointInRect(&point, &action)) connection_action();
@@ -1581,7 +1746,7 @@ static void click_desktop(SDL_Point point, int clicks)
             else if (menu_targets[row] == CHANNELS) open_channels();
             else {
                 raise_pane(menu_targets[row], 1);
-                if (menu_targets[row] == SERVERS) editing_nick = !session;
+                if (menu_targets[row] == SERVERS) server_field = session ? SERVER_NO_FIELD : SERVER_NICK;
             }
         }
     }
@@ -1716,10 +1881,81 @@ static int handle_quit_dialog(const SDL_Event *event)
     return 1;
 }
 
+static InputField focused_input(void)
+{
+    if (!session) {
+        switch (server_field) {
+        case SERVER_NICK: return (InputField){nickname, sizeof nickname, &server_positions[SERVER_NICK]};
+        case SERVER_HOST: return (InputField){custom_host, sizeof custom_host, &server_positions[SERVER_HOST]};
+        case SERVER_PORT: return (InputField){custom_port, sizeof custom_port, &server_positions[SERVER_PORT]};
+        default: break;
+        }
+    }
+    if (editing_channel) return (InputField){channel_filter, sizeof channel_filter, &filter_position};
+    if (composer_focus) return (InputField){drafts[active], LINE_BYTES - sizeof "<you> ", &draft_positions[active]};
+    return (InputField){0};
+}
+
+static int input_accepts(InputField field, const char *added, size_t length, size_t caret)
+{
+    if (field.value == nickname) {
+        char candidate[sizeof nickname];
+        SDL_snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)caret, field.value, added, field.value + caret);
+        return irc_valid_nick(candidate);
+    }
+    if (field.value == custom_host || field.value == custom_port) {
+        for (size_t i = 0; i < length; i++)
+            if (field.value == custom_port ? !g_ascii_isdigit(added[i]) :
+                !g_ascii_isalnum(added[i]) && !strchr(".-:", added[i])) return 0;
+        return 1;
+    }
+    return utf8_valid(added, length, 0);
+}
+
+static void insert_input(InputField field, const char *added)
+{
+    if (!field.value) return;
+    size_t length = strlen(field.value), count = strlen(added);
+    size_t caret = SDL_min(field.position->caret, length);
+    if (!count || length + count >= field.capacity || !input_accepts(field, added, count, caret)) return;
+    memmove(field.value + caret + count, field.value + caret, length - caret + 1);
+    memcpy(field.value + caret, added, count);
+    field.position->caret = caret + count;
+    last_input_change = SDL_GetTicks();
+    if (field.value == channel_filter) filter_list();
+}
+
+static void move_input(InputField field, SDL_Keycode key)
+{
+    if (!field.value) return;
+    size_t length = strlen(field.value), caret = SDL_min(field.position->caret, length);
+    switch (key) {
+    case SDLK_LEFT: caret = utf8_prev(field.value, caret); break;
+    case SDLK_RIGHT: caret = utf8_next(field.value, length, caret); break;
+    case SDLK_HOME: caret = 0; break;
+    case SDLK_END: caret = length; break;
+    default: break;
+    }
+    field.position->caret = caret;
+    last_input_change = SDL_GetTicks();
+}
+
+static void delete_input(InputField field, SDL_Keycode key)
+{
+    if (!field.value) return;
+    size_t length = strlen(field.value), caret = SDL_min(field.position->caret, length);
+    size_t start = key == SDLK_BACKSPACE ? utf8_prev(field.value, caret) : caret;
+    size_t end = key == SDLK_DELETE ? utf8_next(field.value, length, caret) : caret;
+    if (start == end) return;
+    memmove(field.value + start, field.value + end, length - end + 1);
+    field.position->caret = start;
+    last_input_change = SDL_GetTicks();
+    if (field.value == channel_filter) filter_list();
+}
+
 static int handle_event(SDL_Window *window, const SDL_Event *event)
 {
     if (quit_dialog) return handle_quit_dialog(event);
-    char *draft = drafts[active];
     switch (event->type) {
     case SDL_QUIT:
         return 0;
@@ -1777,30 +2013,9 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         }
         break;
     }
-    case SDL_TEXTINPUT: {
-        if (*member_menu_nick) break;
-        if (editing_nick && !session) {
-            char candidate[IRC_NICK_MAX + 1];
-            int length = snprintf(candidate, sizeof candidate, "%s%s", nickname, event->text.text);
-            if (length > 0 && length <= IRC_NICK_MAX && irc_valid_nick(candidate))
-                memcpy(nickname, candidate, (size_t)length + 1);
-            break;
-        }
-        if (editing_channel) {
-            size_t length = strlen(channel_filter), added = strlen(event->text.text);
-            if (length + added < sizeof channel_filter && utf8_valid(event->text.text, added, 0)) {
-                memcpy(channel_filter + length, event->text.text, added + 1);
-                filter_list();
-            }
-            break;
-        }
-        if (!composer_focus) break;
-        size_t length = strlen(draft), added = strlen(event->text.text);
-        if (length + added < LINE_BYTES - sizeof "<you> " &&
-            utf8_valid(event->text.text, added, 0))
-            memcpy(draft + length, event->text.text, added + 1);
+    case SDL_TEXTINPUT:
+        if (!*member_menu_nick) insert_input(focused_input(), event->text.text);
         break;
-    }
     case SDL_KEYDOWN:
         if (*member_menu_nick && event->key.keysym.sym != SDLK_ESCAPE) break;
         switch (event->key.keysym.sym) {
@@ -1834,7 +2049,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         case SDLK_F2:
             if (!event->key.repeat) {
                 raise_pane(SERVERS, 1);
-                editing_nick = !session;
+                server_field = session ? SERVER_NO_FIELD : SERVER_NICK;
             }
             break;
         case SDLK_UP:
@@ -1842,6 +2057,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
             if (stack[WINDOWS - 1] == SERVERS && panes[SERVERS].visible && !session) {
                 int step = event->key.keysym.sym == SDLK_UP ? NETWORKS - 1 : 1;
                 select_network((selected_network + step) % NETWORKS);
+                server_field = selected_network == CUSTOM_NETWORK && !*custom_host ? SERVER_HOST : SERVER_NICK;
             }
             break;
         case SDLK_PAGEUP:
@@ -1851,12 +2067,15 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
                             (event->key.keysym.sym == SDLK_PAGEUP ? -1 : 1));
             break;
         case SDLK_a:
-            if (editing_channel && (event->key.keysym.mod & KMOD_CTRL)) {
-                channel_filter[0] = '\0';
-                filter_list();
+            if (event->key.keysym.mod & KMOD_CTRL) {
+                InputField field = focused_input();
+                if (field.value && field.value != drafts[active]) {
+                    field.value[0] = '\0';
+                    *field.position = (InputPosition){0};
+                    last_input_change = SDL_GetTicks();
+                    if (field.value == channel_filter) filter_list();
+                }
             }
-            if (editing_nick && !session && (event->key.keysym.mod & KMOD_CTRL))
-                nickname[0] = '\0';
             break;
         case SDLK_F9:
             if (!event->key.repeat) {
@@ -1865,19 +2084,30 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
             }
             break;
         case SDLK_TAB:
-            if (!event->key.repeat) {
+            if (!event->key.repeat && stack[WINDOWS - 1] == SERVERS && panes[SERVERS].visible && !session) {
+                if (selected_network != CUSTOM_NETWORK) server_field = SERVER_NICK;
+                else {
+                    int backwards = event->key.keysym.mod & KMOD_SHIFT;
+                    int field = server_field == SERVER_NO_FIELD ? SERVER_NICK :
+                                SERVER_NICK + (server_field - SERVER_NICK + (backwards ? 2 : 1)) % 3;
+                    server_field = field;
+                }
+            } else if (!event->key.repeat) {
                 int step = event->key.keysym.mod & KMOD_SHIFT ? CONVERSATIONS - 1 : 1;
                 int next = (active + step) % CONVERSATIONS;
                 while (!room_open(next)) next = (next + step) % CONVERSATIONS;
                 raise_pane(next, 1);
             }
             break;
+        case SDLK_LEFT:
+        case SDLK_RIGHT:
+        case SDLK_HOME:
+        case SDLK_END:
+            move_input(focused_input(), event->key.keysym.sym);
+            break;
         case SDLK_BACKSPACE:
-            if (editing_nick && !session && *nickname) nickname[strlen(nickname) - 1] = '\0';
-            else if (editing_channel) {
-                channel_filter[utf8_prev(channel_filter, strlen(channel_filter))] = '\0';
-                filter_list();
-            } else if (composer_focus) draft[utf8_prev(draft, strlen(draft))] = '\0';
+        case SDLK_DELETE:
+            delete_input(focused_input(), event->key.keysym.sym);
             break;
         case SDLK_RETURN:
         case SDLK_KP_ENTER:
@@ -2032,16 +2262,45 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
 
     SDL_Event event = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_F2}};
     handle_event(window, &event);
-    if (!panes[SERVERS].visible || !editing_nick || *nickname || !present(renderer, *texture)) return 0;
+    if (!panes[SERVERS].visible || server_field != SERVER_NICK || *nickname || !present(renderer, *texture)) return 0;
     smoke_click(window, server_action(panes[SERVERS].rect));
-    if (session || link_state != FAILED || !editing_nick) return 0;
+    if (session || link_state != FAILED || server_field != SERVER_NICK) return 0;
     SDL_Event input = {.text.type = SDL_TEXTINPUT};
     strcpy(input.text.text, "bad nick");
     handle_event(window, &input);
     if (*nickname || irc_valid_nick("bad\r\nNICK other")) return 0;
     strcpy(input.text.text, "DivTest");
     handle_event(window, &input);
+    event.key.keysym.sym = SDLK_HOME;
+    handle_event(window, &event);
+    event.key.keysym.sym = SDLK_RIGHT;
+    handle_event(window, &event);
+    strcpy(input.text.text, "x");
+    handle_event(window, &input);
+    if (strcmp(nickname, "DxivTest")) return 0;
+    event.key.keysym.sym = SDLK_BACKSPACE;
+    handle_event(window, &event);
     if (strcmp(nickname, "DivTest")) return 0;
+
+    SDL_Rect directory = panes[SERVERS].rect;
+    smoke_click(window, network_row(directory, CUSTOM_NETWORK));
+    if (selected_network != CUSTOM_NETWORK || server_field != SERVER_HOST) return 0;
+    strcpy(input.text.text, "irc.example.net");
+    handle_event(window, &input);
+    if (strcmp(custom_host, "irc.example.net") || !valid_host(custom_host) || !valid_host("::1") ||
+        valid_host("ircs://invalid") || valid_host("bad-.example")) return 0;
+    event.key.keysym.sym = SDLK_TAB;
+    handle_event(window, &event);
+    if (server_field != SERVER_PORT) return 0;
+    event.key.keysym.sym = SDLK_a;
+    event.key.keysym.mod = KMOD_CTRL;
+    handle_event(window, &event);
+    strcpy(input.text.text, "65536");
+    handle_event(window, &input);
+    smoke_click(window, server_action(directory));
+    if (session || server_field != SERVER_PORT || link_state != FAILED ||
+        parse_port(custom_port) || parse_port("65535") != 65535) return 0;
+    event.key.keysym.mod = 0;
 
     event.key.keysym.sym = SDLK_F4;
     handle_event(window, &event);
@@ -2050,8 +2309,13 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     list_entry(&row);
     strcpy(row.channel, "#other");
     list_entry(&row);
-    strcpy(input.text.text, "fir");
+    strcpy(input.text.text, "fr");
     handle_event(window, &input);
+    event.key.keysym.sym = SDLK_LEFT;
+    handle_event(window, &event);
+    strcpy(input.text.text, "i");
+    handle_event(window, &input);
+    if (strcmp(channel_filter, "fir")) return 0;
     if (listed_count != 2 || match_count != 1 || strcmp(listed[matches[0]].name, "#first")) return 0;
     SDL_Rect r = panes[CHANNELS].rect;
     smoke_click(window, (SDL_Rect){r.x + 19, r.y + LIST_TOP, 40, LIST_ROW_HEIGHT});
@@ -2061,6 +2325,18 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     channel_event(&join);
     int id = find_room("#FIRST");
     if (id < FIRST_CHANNEL || !panes[id].visible || active != id || !present(renderer, *texture)) return 0;
+    strcpy(input.text.text, "aéz");
+    handle_event(window, &input);
+    event.key.keysym.sym = SDLK_LEFT;
+    handle_event(window, &event);
+    event.key.keysym.sym = SDLK_LEFT;
+    handle_event(window, &event);
+    if (draft_positions[id].caret != 1) return 0;
+    event.key.keysym.sym = SDLK_DELETE;
+    handle_event(window, &event);
+    strcpy(input.text.text, "ñ");
+    handle_event(window, &input);
+    if (strcmp(drafts[id], "añz") || draft_positions[id].caret != 3) return 0;
     add_member(&rooms[id], "TestNick", '@');
     SDL_Rect panel = member_panel(panes[id].rect);
     smoke_click(window, (SDL_Rect){panel.x + 22, panel.y + 21, 40, ROW_HEIGHT});
@@ -2158,6 +2434,7 @@ int main(int argc, char **argv)
             goto done;
         }
     } else {
+        load_custom_server();
         arrow_cursor = create_div_cursor(icon_1, 14, 1);
         move_cursor = create_div_cursor(icon_2, 16, 2);
         if (arrow_cursor) SDL_SetCursor(arrow_cursor);

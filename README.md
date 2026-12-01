@@ -23,7 +23,9 @@ Run `make check` for the headless desktop smoke test.
 
 1. Open **Servers** (**F2**), select a network, and enter a nickname.
    Click **Connect**. The server console shows the confirmed nickname and
-   any registration replies.
+   any registration replies. To use another network, select **Custom** and
+   enter the server hostname or IP address and its TLS port (default 6697).
+   DivIRC remembers the custom address and port when you click Connect.
 2. Open **Channels** (**F4**) to load the server's published channel list.
    Filter by name and scroll with the wheel or Page Up and Page Down.
    Select a row and click **Join**, or double-click the row. For an unlisted
@@ -61,6 +63,9 @@ appear in the server console.
 The floating Desktop menu is open at launch. Click **Desktop** in the dock
 to hide or reopen it.
 
+- In text fields, use **Left** and **Right** to move the caret, or **Home**
+  and **End** to jump to either end. Backspace deletes before the caret
+  and Delete removes the character after it.
 - **F3** opens the server console. Commands include `/list [#channel]`,
   `/join #channel`, `/nick [nickname]`, `/whois nickname`, and `/help`.
 - **F8** opens Display. Choose from 800×600, 960×600, 1024×768, 1280×720,
