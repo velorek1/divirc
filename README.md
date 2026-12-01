@@ -51,7 +51,13 @@ in the server console. Use `/msg Nick message` to open a private window
 and send the first message. Incoming messages from other people appear
 under their nickname in the dock with an unread marker.
 
+Click a nickname to select and highlight it. Right-click a nickname for **WHOIS** or **Private chat**. WHOIS replies
+appear in the server console.
+
 ## Desktop controls
+
+The floating Desktop menu is open at launch. Click **Desktop** in the dock
+to hide or reopen it.
 
 - **F3** opens the server console. Commands include `/list [#channel]`,
   `/join #channel`, `/nick [nickname]`, `/whois nickname`, and `/help`.
@@ -60,6 +66,7 @@ under their nickname in the dock with an unread marker.
 - Drag windows by their title bars. Resize the console and channel windows
   from their lower-right corners, or double-click a title to maximize or
   restore. Use the dock to raise or reopen a window.
-  ![Alt text](divirc.png?raw=true "Demo")
 - **F1** opens controls, **F9** resets the window arrangement,
-  **Alt+Enter** toggles fullscreen, and **Escape** quits.
+  **Alt+Enter** toggles fullscreen, and **Escape** opens the quit dialog.
+  Press Tab or Shift+Tab to switch between Yes and No, and Enter to confirm.
+  Drag its title bar to move it. Escape closes the dialog.

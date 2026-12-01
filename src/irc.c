@@ -241,6 +241,25 @@ static gboolean handle_line(IrcSession *session, GOutputStream *output,
                command_is(command, "489")) {
         copy_word(channel, sizeof channel, after_word(params), " ");
         emit_event(session, IRC_JOIN_ERROR, body ? body + 2 : "Server rejected the join.", channel, NULL, 0);
+    } else if (command_is(command, "311") && body) {
+        const char *nick = after_word(params);
+        const char *user = after_word(nick);
+        const char *host = after_word(user);
+        char whois[IRC_EVENT_TEXT];
+        g_snprintf(whois, sizeof whois, "%.*s (%.*s@%.*s) - %s",
+                   (int)strcspn(nick, " "), nick, (int)strcspn(user, " "), user,
+                   (int)strcspn(host, " "), host, body + 2);
+        emit(session, IRC_LINE, whois);
+    } else if (command_is(command, "312") && body) {
+        const char *server = after_word(after_word(params));
+        char whois[IRC_EVENT_TEXT];
+        g_snprintf(whois, sizeof whois, "Server: %.*s - %s",
+                   (int)strcspn(server, " "), server, body + 2);
+        emit(session, IRC_LINE, whois);
+    } else if (command_is(command, "319") && body) {
+        char whois[IRC_EVENT_TEXT];
+        g_snprintf(whois, sizeof whois, "Channels: %s", body + 2);
+        emit(session, IRC_LINE, whois);
     } else if (body && (command_is(command, "NOTICE") ||
                  (g_ascii_isdigit(command[0]) && g_ascii_isdigit(command[1]) &&
                   g_ascii_isdigit(command[2]) && command[3] == ' ')))
