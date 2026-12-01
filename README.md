@@ -1,2 +1,64 @@
-# divirc
-An IRC client with DIV-Games studio aesthetics
+# DivIRC
+
+A desktop IRC client in C and SDL2 using Divseed's indexed graphics, bitmap
+fonts, floating windows, and nearest-neighbor display scaling. See [NOTICE](NOTICE)
+for attribution.
+
+## Build and run
+
+Requires C11, Make, pkg-config, SDL2 2.0.18+, GLib/GIO, a GIO TLS backend,
+and system CA certificates. On Debian or Ubuntu, install
+`build-essential pkg-config libsdl2-dev libglib2.0-dev glib-networking ca-certificates`.
+
+```sh
+make
+./divirc
+```
+
+Run `make check` for the headless desktop smoke test.
+
+## Connect and join
+
+1. Open **Servers** (**F2**), select a network, and enter a nickname.
+   Click **Connect**. The server console shows the confirmed nickname and
+   any registration replies.
+2. Open **Channels** (**F4**) to load the server's published channel list.
+   Filter by name and scroll with the wheel or Page Up and Page Down.
+   Select a row and click **Join**, or double-click the row. For an unlisted
+   channel, enter its full name in the field and press Enter.
+3. The channel window opens after the server confirms the join. Type a
+   message and press Enter to send it. The nick list on the right shows who
+   is in the channel and highlights your nickname. Scroll over the list to
+   browse it independently of the transcript. Close the window or type `/part`
+   to leave. Minimize to keep the channel open in the dock.
+
+| Network | TLS endpoint |
+| --- | --- |
+| DALnet | `irc.dal.net:6697` |
+| IRC-Hispano (ChatHispano) | `irc.chathispano.com:6697` |
+| Libera.Chat | `irc.libera.chat:6697` |
+| OFTC | `irc.oftc.net:6697` |
+
+DivIRC verifies the server certificate and hostname using the system trust
+store. One network and up to six conversation windows can be active at a
+time. The directory shows up to 20,000 published entries. Nickname, window
+layout, and transcripts are kept for the current run.
+
+## Private messages
+
+Double-click a nickname in a channel's nick list, or enter `/query Nick`
+in the server console. Use `/msg Nick message` to open a private window
+and send the first message. Incoming messages from other people appear
+under their nickname in the dock with an unread marker.
+
+## Desktop controls
+
+- **F3** opens the server console. Commands include `/list [#channel]`,
+  `/join #channel`, `/nick [nickname]`, `/whois nickname`, and `/help`.
+- **F8** opens Display. Choose from 800×600, 960×600, 1024×768, 1280×720,
+  1280×800, 1600×900, or 1920×1080.
+- Drag windows by their title bars. Resize the console and channel windows
+  from their lower-right corners, or double-click a title to maximize or
+  restore. Use the dock to raise or reopen a window.
+- **F1** opens controls, **F9** resets the window arrangement,
+  **Alt+Enter** toggles fullscreen, and **Escape** quits.

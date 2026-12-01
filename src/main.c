@@ -1,0 +1,1866 @@
+#include "display.h"
+#include "graphics.h"
+#include "irc.h"
+#include "utf8.h"
+
+#include <time.h>
+#include "div_icons.h"
+
+#define W UI_WIDTH
+#define H UI_HEIGHT
+#define DOCK_Y (H - 31)
+
+enum { CONVERSATIONS = 7, HISTORY = 256, CONSOLE_HISTORY = 2048,
+       LINE_BYTES = IRC_EVENT_TEXT, MIN_WIDTH = 320, MIN_HEIGHT = 164,
+       ROW_HEIGHT = 16, TITLE_HEIGHT = 24,
+       MIN_CHAT_COLUMNS = 16, WRAPPED_ROWS = (LINE_BYTES + MIN_CHAT_COLUMNS - 1) / MIN_CHAT_COLUMNS };
+enum { WELL = 5, DESKTOP, STIPPLE, BLUE, GREEN, AMBER, SHADOW, STEEL,
+       LIGHT, WHITE, SELECTED, TRACK = 40, EVEN, PINK };
+enum { STATUS, FIRST_CHANNEL, CHANNELS = CONVERSATIONS, CLOCK, MENU, HELP, SERVERS, DISPLAY, WINDOWS };
+enum { LIST_LIMIT = 20000, LIST_ROW_HEIGHT = 19, LIST_TOP = 100 };
+enum { MOVE_WINDOW, RESIZE_WINDOW, SCROLL_WINDOW, SCROLL_CHANNEL_LIST, SCROLL_MEMBERS };
+enum { MINIMIZE, MAXIMIZE, CLOSE };
+typedef enum { OFFLINE, CONNECTING, REGISTERING, ONLINE, STOPPING, FAILED } LinkState;
+
+static const struct {
+    const char *name, *host;
+    uint16_t port;
+} networks[] = {
+    {"DALnet", "irc.dal.net", 6697},
+    {"IRC-Hispano", "irc.chathispano.com", 6697},
+    {"Libera.Chat", "irc.libera.chat", 6697},
+    {"OFTC", "irc.oftc.net", 6697}
+};
+enum { NETWORKS = sizeof networks / sizeof networks[0] };
+static const SDL_Point resolutions[] = {{800, 600}, {960, 600}, {1024, 768}, {1280, 720},
+                                        {1280, 800}, {1600, 900}, {1920, 1080}};
+enum { DEFAULT_PRESET = 1 };
+static int display_preset = DEFAULT_PRESET, requested_preset = -1;
+static const char *link_labels[] = {"OFFLINE", "CONNECTING", "REGISTERING", "CONNECTED", "CLOSING", "FAILED"};
+static IrcSession *session;
+static LinkState link_state;
+static int selected_network, editing_nick;
+static char confirmed_nick[IRC_EVENT_TEXT];
+static char nickname[IRC_NICK_MAX + 1];
+static char link_detail[IRC_EVENT_TEXT] = "Choose a network, then enter your nickname.";
+static const SDL_Rect servers_button = {92, 6, 105, 21};
+static const SDL_Rect channels_button = {205, 6, 120, 21};
+static const SDL_Rect display_button = {333, 6, 113, 21};
+
+typedef struct {
+    char name[IRC_CHANNEL_MAX + 1], topic[IRC_EVENT_TEXT];
+    unsigned users;
+} ListedChannel;
+
+static ListedChannel *listed;
+static size_t listed_count, listed_capacity, matches[LIST_LIMIT], match_count, list_first;
+static int list_selected = -1, list_waiting, list_complete, editing_channel;
+static Uint32 list_activity, join_started;
+static char channel_filter[IRC_CHANNEL_MAX + 1], pending_join[IRC_CHANNEL_MAX + 1];
+static char list_notice[100];
+
+typedef struct {
+    SDL_Rect rect, restore;
+    int visible, maximized;
+    Uint32 opened;
+    int animating;
+} Pane;
+
+typedef struct {
+    int id, mode;
+    SDL_Point mouse;
+    SDL_Rect rect;
+    int scroll_offset;
+} Gesture;
+
+typedef struct {
+    const char *text;
+    int first;
+} TranscriptRow;
+
+typedef struct {
+    char name[IRC_MEMBER_BYTES];
+    char role;
+} Member;
+
+typedef struct {
+    char name[IRC_CHANNEL_MAX + 1], topic[IRC_EVENT_TEXT];
+    char (*lines)[LINE_BYTES];
+    size_t capacity, count, next, scroll;
+    int leaving, private_chat, unread;
+    Member *members;
+    size_t member_count, member_capacity, member_first;
+    int names_ready;
+} Conversation;
+
+static char channel_history[CONVERSATIONS - 1][HISTORY][LINE_BYTES];
+static Conversation rooms[CONVERSATIONS] = {
+    [STATUS] = {.name = "Status",
+        .lines = (char [CONSOLE_HISTORY][LINE_BYTES]){"* Open Servers (F2), choose a network and enter your nickname.",
+                                                     "* Press F4 to browse channels once connected."},
+        .capacity = CONSOLE_HISTORY, .count = 2, .next = 2}
+};
+
+static int active = STATUS;
+static char drafts[CONVERSATIONS][LINE_BYTES];
+static byte indexed[UI_MAX_WIDTH * UI_MAX_HEIGHT];
+static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
+
+static const SDL_Rect defaults[WINDOWS] = {
+    [STATUS] = {23, 55, 609, 409}, [CHANNELS] = {142, 64, 614, 457},
+    [CLOCK] = {0, 6, 111, 21}, [MENU] = {18, 39, 200, 195},
+    [HELP] = {263, 115, 425, 292}, [SERVERS] = {172, 81, 454, 337},
+    [DISPLAY] = {215, 72, 254, 228}
+};
+static const char *titles[WINDOWS] = {
+    [STATUS] = "Status", [CHANNELS] = "Channel List", [CLOCK] = "Clock", [MENU] = "Desktop",
+    [HELP] = "Desktop controls", [SERVERS] = "Server Directory", [DISPLAY] = "Display"
+};
+static const char *menu_items[] = {"Servers   F2", "Channels  F4", "Display   F8", "Clock", "Desktop controls", "Reset layout"};
+static const int menu_targets[] = {SERVERS, CHANNELS, DISPLAY, CLOCK, HELP};
+static Pane panes[WINDOWS];
+/* Back to front. Stable IDs keep a room's history and draft with its window. */
+static int stack[WINDOWS];
+static Gesture gesture = {.id = -1};
+static SDL_Point pointer = {-1, -1};
+static int pressed_id = -1, pressed_control = -1;
+static int composer_focus = 1;
+static SDL_Cursor *arrow_cursor, *move_cursor;
+
+static int room_open(int id)
+{
+    return id == STATUS || (id >= FIRST_CHANNEL && id < CONVERSATIONS && rooms[id].name[0]);
+}
+
+static SDL_Rect room_geometry(int id)
+{
+    int step = id - FIRST_CHANNEL;
+    return (SDL_Rect){52 + step * 23, 87 + step * 15, SDL_min(W - 194, 850), SDL_min(376, H - 195)};
+}
+
+static void reset_layout(void)
+{
+    for (int id = 0; id < WINDOWS; id++) {
+        stack[id] = id;
+        SDL_Rect r = defaults[id];
+        int visible = id == STATUS || id == CLOCK || (id > STATUS && room_open(id));
+        if (id > STATUS && room_open(id)) r = room_geometry(id);
+        if (id == CLOCK) r.x = W - r.w - 18;
+        if (id == STATUS) {
+            r.w = SDL_min(W - 46, W * 3 / 4);
+            r.h = SDL_min(H - 108, H * 3 / 4);
+        }
+        panes[id] = (Pane){.rect = r, .visible = visible};
+    }
+    memmove(stack, stack + 1, (WINDOWS - 1) * sizeof stack[0]);
+    stack[WINDOWS - 1] = STATUS;
+    active = STATUS;
+    editing_nick = editing_channel = 0;
+    for (int id = 0; id < CONVERSATIONS; id++) rooms[id].scroll = 0;
+    composer_focus = 1;
+    gesture.id = pressed_id = -1;
+}
+
+static void box(byte color, int x, int y, int width, int height)
+{
+    wbox(indexed, W, H, color, x, y, width, height);
+}
+
+static void fill(SDL_Rect r, byte color)
+{
+    box(color, r.x, r.y, r.w, r.h);
+}
+
+static void outline(SDL_Rect r, byte color)
+{
+    wrectangulo(indexed, W, H, color, r.x, r.y, r.w, r.h);
+}
+
+static void bevel(SDL_Rect r, byte body, byte top, byte bottom)
+{
+    fill(r, body);
+    box(top, r.x, r.y, r.w, 1);
+    box(top, r.x, r.y + 1, 1, r.h - 1);
+    box(bottom, r.x + 1, r.y + r.h - 1, r.w - 1, 1);
+    box(bottom, r.x + r.w - 1, r.y + 1, 1, r.h - 1);
+}
+
+static void text(int x, int y, const char *s, byte color, int width)
+{
+    if (width >= FONT_WIDTH) graphics_text(indexed, x, y, s, color, (size_t)width / FONT_WIDTH);
+}
+
+static void title(int x, int y, const char *s, byte color)
+{
+    wwrite(indexed, W, H, x + 1, y + 1, 0, (byte *)s, SHADOW);
+    wwrite(indexed, W, H, x, y, 0, (byte *)s, color);
+}
+
+static int pane_at(SDL_Point point)
+{
+    for (int i = WINDOWS - 1; i >= 0; i--) {
+        int id = stack[i];
+        if (panes[id].visible && SDL_PointInRect(&point, &panes[id].rect)) return id;
+    }
+    return -1;
+}
+
+static void raise_pane(int id, int animate)
+{
+    int i = 0;
+    while (stack[i] != id) i++;
+    memmove(stack + i, stack + i + 1, (size_t)(WINDOWS - i - 1) * sizeof stack[0]);
+    stack[WINDOWS - 1] = id;
+    if (!panes[id].visible && animate) {
+        panes[id].opened = SDL_GetTicks();
+        panes[id].animating = 1;
+    }
+    panes[id].visible = 1;
+    if (id < CONVERSATIONS) {
+        active = id;
+        rooms[id].unread = 0;
+    }
+    composer_focus = id < CONVERSATIONS;
+    if (id != SERVERS) editing_nick = 0;
+    if (id != CHANNELS) editing_channel = 0;
+}
+
+static void hide_pane(int id)
+{
+    panes[id].visible = panes[id].animating = 0;
+    if (id == SERVERS) editing_nick = 0;
+    if (id == CHANNELS) editing_channel = 0;
+    if (id != active) return;
+    composer_focus = 0;
+    for (int layer = WINDOWS - 1; layer >= 0; layer--) {
+        int next = stack[layer];
+        if (next < CONVERSATIONS && panes[next].visible) {
+            active = next;
+            composer_focus = 1;
+            return;
+        }
+    }
+}
+
+static SDL_Rect control_rect(SDL_Rect r, int control)
+{
+    return (SDL_Rect){r.x + r.w - 20 - 19 * (CLOSE - control), r.y + 5, 14, 14};
+}
+
+static SDL_Rect dock_button(int slot)
+{
+    int width = SDL_min(126, (W - 20) / (CONVERSATIONS + 2));
+    return (SDL_Rect){10 + width * slot, DOCK_Y + 5, width - 5, 21};
+}
+
+static int dock_ids(int ids[])
+{
+    int count = 0;
+    ids[count++] = -1;
+    ids[count++] = STATUS;
+    ids[count++] = CHANNELS;
+    for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++)
+        if (room_open(id)) ids[count++] = id;
+    return count;
+}
+
+static const char *pane_name(int id)
+{
+    return id > STATUS && id < CONVERSATIONS ? rooms[id].name : titles[id];
+}
+
+static SDL_Rect composer(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + 8, r.y + r.h - 45, r.w - 16, 25};
+}
+
+static SDL_Rect send_button(SDL_Rect r)
+{
+    SDL_Rect field = composer(r);
+    return (SDL_Rect){field.x + field.w - 52, field.y + 2, 50, field.h - 4};
+}
+
+static int member_width(SDL_Rect r)
+{
+    return SDL_clamp(r.w / 4, 116, 190);
+}
+
+static SDL_Rect track_rect(int id, SDL_Rect r)
+{
+    int inset = id == STATUS || rooms[id].private_chat ? 0 : member_width(r) + 6;
+    return (SDL_Rect){r.x + r.w - 20 - inset, r.y + 52, 12, r.h - 104};
+}
+
+static int chat_columns(int id, SDL_Rect r)
+{
+    return (track_rect(id, r).x - r.x - 26) / FONT_WIDTH;
+}
+
+static int chat_rows(SDL_Rect r)
+{
+    return (r.h - 112) / ROW_HEIGHT;
+}
+
+static size_t transcript(const Conversation *room, int columns, TranscriptRow rows[])
+{
+    size_t count = 0;
+    for (size_t i = 0; i < room->count; i++) {
+        size_t slot = (room->next + room->capacity - room->count + i) % room->capacity;
+        const char *line = room->lines[slot];
+        size_t length = strlen(line), offset = 0;
+        do {
+            if (rows) rows[count] = (TranscriptRow){line + offset, offset == 0};
+            count++;
+            for (int column = 0; column < columns && offset < length; column++)
+                offset = utf8_next(line, length, offset);
+        } while (offset < length);
+    }
+    return count;
+}
+
+static size_t scroll_limit(size_t count, SDL_Rect r)
+{
+    size_t visible = (size_t)chat_rows(r);
+    return count > visible ? count - visible : 0;
+}
+
+static void scroll_to(int id, Sint64 position)
+{
+    SDL_Rect r = panes[id].rect;
+    size_t limit = scroll_limit(transcript(&rooms[id], chat_columns(id, r), NULL), r);
+    rooms[id].scroll = (size_t)SDL_clamp(position, 0, (Sint64)limit);
+}
+
+static SDL_Rect scrollbar_thumb(SDL_Rect track, size_t count, int visible, size_t scroll)
+{
+    track.x += 2;
+    track.y += 2;
+    track.w -= 4;
+    track.h -= 4;
+    if (count > (size_t)visible) {
+        int thumb = SDL_max(12, track.h * visible / (int)count);
+        track.y += (track.h - thumb) * ((int)count - visible - (int)scroll) / ((int)count - visible);
+        track.h = thumb;
+    }
+    return track;
+}
+
+static byte link_color(void)
+{
+    return link_state == ONLINE ? GREEN : link_state == FAILED ? PINK : AMBER;
+}
+
+static void append_line(int id, const char *line)
+{
+    Conversation *room = &rooms[id];
+    size_t size = SDL_min(strlen(line), (size_t)LINE_BYTES - 1);
+    while (((unsigned char)line[size] & 0xc0) == 0x80) size--;
+    memcpy(room->lines[room->next], line, size);
+    room->lines[room->next][size] = '\0';
+    room->next = (room->next + 1) % room->capacity;
+    if (room->count < room->capacity) room->count++;
+}
+
+static void status_line(const char *line)
+{
+    append_line(STATUS, line);
+}
+
+static void set_link(LinkState state, const char *detail)
+{
+    link_state = state;
+    snprintf(link_detail, sizeof link_detail, "%s", detail);
+    char summary[LINE_BYTES + 2];
+    snprintf(summary, sizeof summary, "* %s", detail);
+    status_line(summary);
+}
+
+static void select_network(int index)
+{
+    if (session || selected_network == index) return;
+    selected_network = index;
+    if (link_state == FAILED) {
+        link_state = OFFLINE;
+        snprintf(link_detail, sizeof link_detail, "Ready to connect to %s.", networks[index].name);
+    }
+}
+
+static void connection_action(void)
+{
+    if (session) {
+        if (link_state != STOPPING) {
+            set_link(STOPPING, "Closing connection...");
+            irc_cancel(session);
+        }
+        return;
+    }
+    if (!irc_valid_nick(nickname)) {
+        set_link(FAILED, "Enter a valid IRC nickname.");
+        editing_nick = 1;
+        return;
+    }
+    session = irc_start(networks[selected_network].host, networks[selected_network].port, nickname);
+    if (!session) {
+        set_link(FAILED, "Could not start the network worker.");
+        return;
+    }
+    editing_nick = 0;
+    char detail[100];
+    snprintf(detail, sizeof detail, "Connecting to %s:%u...",
+             networks[selected_network].host, networks[selected_network].port);
+    set_link(CONNECTING, detail);
+}
+
+static void open_console(void)
+{
+    raise_pane(STATUS, 1);
+}
+
+static int find_room(const char *name)
+{
+    for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++)
+        if (room_open(id) && irc_name_equal(rooms[id].name, name)) return id;
+    return -1;
+}
+
+static size_t member_position(const Conversation *room, const char *name)
+{
+    size_t low = 0, high = room->member_count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (irc_name_compare(room->members[mid].name, name) < 0) low = mid + 1;
+        else high = mid;
+    }
+    return low;
+}
+
+static void add_member(Conversation *room, const char *name, char role)
+{
+    if (!*name) return;
+    size_t pos = member_position(room, name);
+    if (pos < room->member_count && irc_name_equal(room->members[pos].name, name)) {
+        if (role) room->members[pos].role = role;
+        return;
+    }
+    if (room->member_count == room->member_capacity) {
+        size_t capacity = room->member_capacity ? room->member_capacity * 2 : 32;
+        Member *members = SDL_realloc(room->members, capacity * sizeof *members);
+        if (!members) return;
+        room->members = members;
+        room->member_capacity = capacity;
+    }
+    memmove(room->members + pos + 1, room->members + pos, (room->member_count - pos) * sizeof(Member));
+    SDL_strlcpy(room->members[pos].name, name, sizeof room->members[pos].name);
+    room->members[pos].role = role;
+    room->member_count++;
+}
+
+static void roster_event(const IrcEvent *event)
+{
+    for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++) {
+        Conversation *room = &rooms[id];
+        if (!room_open(id) || room->private_chat || (*event->channel && !irc_name_equal(event->channel, room->name))) continue;
+        if (event->kind == IRC_NAMES_END) {
+            room->names_ready = 1;
+        } else if (event->kind == IRC_MEMBER) {
+            add_member(room, event->actor, *event->text);
+        } else {
+            size_t pos = member_position(room, event->actor);
+            if (pos == room->member_count || !irc_name_equal(room->members[pos].name, event->actor)) continue;
+            char role = room->members[pos].role;
+            room->member_count--;
+            memmove(room->members + pos, room->members + pos + 1, (room->member_count - pos) * sizeof(Member));
+            if (event->kind == IRC_MEMBER_RENAMED) add_member(room, event->text, role);
+        }
+    }
+}
+
+static void forget_room(int id)
+{
+    hide_pane(id);
+    SDL_free(rooms[id].members);
+    rooms[id] = (Conversation){0};
+    drafts[id][0] = '\0';
+    if (active == id) open_console();
+}
+
+static int private_room(const char *nick, int focus)
+{
+    if (!irc_valid_nick(nick) || irc_name_equal(nick, confirmed_nick)) return -1;
+    int id = find_room(nick);
+    if (id < 0) {
+        for (id = FIRST_CHANNEL; id < CONVERSATIONS && room_open(id); id++) {}
+        if (id == CONVERSATIONS) return -1;
+        rooms[id] = (Conversation){.lines = channel_history[id - FIRST_CHANNEL],
+                                   .capacity = HISTORY, .private_chat = 1};
+        SDL_strlcpy(rooms[id].name, nick, sizeof rooms[id].name);
+        panes[id] = (Pane){.rect = room_geometry(id)};
+        append_line(id, "* Private conversation.");
+    }
+    if (focus) raise_pane(id, 1);
+    return id;
+}
+
+static void private_event(const IrcEvent *event)
+{
+    if (event->kind == IRC_PRIVATE_ERROR) {
+        int id = find_room(event->actor);
+        if (id >= FIRST_CHANNEL && rooms[id].private_chat) append_line(id, event->text);
+        else status_line(event->text);
+        return;
+    }
+    int id = private_room(event->actor, 0);
+    char line[LINE_BYTES + IRC_MEMBER_BYTES + 4];
+    SDL_snprintf(line, sizeof line, "<%s> %s", event->actor, event->text);
+    if (id < FIRST_CHANNEL) {
+        status_line("* Incoming private message. No conversation window is available.");
+        status_line(line);
+        return;
+    }
+    append_line(id, line);
+    if (stack[WINDOWS - 1] != id || !panes[id].visible) rooms[id].unread = 1;
+}
+
+static int send_chat(int id, const char *message)
+{
+    Conversation *room = &rooms[id];
+    char wire[LINE_BYTES + IRC_CHANNEL_MAX + 16];
+    SDL_snprintf(wire, sizeof wire, "PRIVMSG %s :%s", room->name, message);
+    if (strlen(wire) > 510) {
+        append_line(id, "* Message is too long for IRC.");
+        return 0;
+    }
+    if (room->leaving || link_state != ONLINE || !irc_send(session, wire)) {
+        append_line(id, "* Message could not be queued.");
+        return 0;
+    }
+    char echo[LINE_BYTES + IRC_EVENT_TEXT + 4];
+    SDL_snprintf(echo, sizeof echo, "<%s> %s", confirmed_nick, message);
+    append_line(id, echo);
+    room->scroll = 0;
+    return 1;
+}
+
+static int contains_filter(const char *name)
+{
+    size_t size = strlen(channel_filter);
+    for (const char *p = name; *p; p++)
+        if (!SDL_strncasecmp(p, channel_filter, size)) return 1;
+    return !size;
+}
+
+static void filter_list(void)
+{
+    match_count = list_first = 0;
+    list_selected = -1;
+    for (size_t i = 0; i < listed_count; i++)
+        if (contains_filter(listed[i].name)) matches[match_count++] = i;
+}
+
+static void list_entry(const IrcEvent *event)
+{
+    if (listed_count == LIST_LIMIT) return;
+    if (listed_count == listed_capacity) {
+        size_t capacity = SDL_min(LIST_LIMIT, listed_capacity ? listed_capacity * 2 : 128);
+        ListedChannel *entries = SDL_realloc(listed, capacity * sizeof *listed);
+        if (!entries) return;
+        listed = entries;
+        listed_capacity = capacity;
+    }
+    ListedChannel *entry = &listed[listed_count];
+    SDL_strlcpy(entry->name, event->channel, sizeof entry->name);
+    SDL_strlcpy(entry->topic, event->text, sizeof entry->topic);
+    entry->users = event->users;
+    if (contains_filter(entry->name)) matches[match_count++] = listed_count;
+    listed_count++;
+}
+
+static void request_list(const char *args)
+{
+    if (link_state != ONLINE) {
+        SDL_strlcpy(list_notice, "Connect to a server first (F2).", sizeof list_notice);
+        status_line("* Connect to a server first (F2).");
+        return;
+    }
+    if (list_waiting) return;
+    char command[LINE_BYTES + 8];
+    SDL_snprintf(command, sizeof command, "LIST%s%s", args ? " " : "", args ? args : "");
+    if (!irc_send(session, command)) {
+        SDL_strlcpy(list_notice, "Could not queue LIST.", sizeof list_notice);
+        return;
+    }
+    listed_count = 0;
+    filter_list();
+    list_waiting = 1;
+    list_complete = 0;
+    list_activity = SDL_GetTicks();
+    list_notice[0] = '\0';
+}
+
+static void open_channels(void)
+{
+    raise_pane(CHANNELS, 1);
+    editing_channel = 1;
+    if (link_state == ONLINE && !list_waiting && !list_complete) request_list(NULL);
+}
+
+static void request_join(const char *name)
+{
+    const char *error = NULL;
+    int id = find_room(name);
+    if (link_state != ONLINE) error = "Connect to a server first (F2).";
+    else if (!irc_valid_channel(name)) error = "Enter a channel name such as #channel.";
+    else if (id >= 0) {
+        raise_pane(id, 1);
+        return;
+    } else if (*pending_join) error = "A join is already pending.";
+    else {
+        for (id = FIRST_CHANNEL; id < CONVERSATIONS && room_open(id); id++) {}
+        if (id == CONVERSATIONS) error = "Leave a channel before opening another.";
+        else {
+            char command[IRC_CHANNEL_MAX + 6];
+            SDL_snprintf(command, sizeof command, "JOIN %s", name);
+            if (irc_send(session, command)) {
+                SDL_strlcpy(pending_join, name, sizeof pending_join);
+                join_started = SDL_GetTicks();
+                list_notice[0] = '\0';
+                return;
+            }
+            error = "Could not queue JOIN.";
+        }
+    }
+    SDL_strlcpy(list_notice, error, sizeof list_notice);
+    status_line(error);
+}
+
+static void part_room(int id)
+{
+    if (rooms[id].private_chat) {
+        forget_room(id);
+        return;
+    }
+    if (rooms[id].leaving) return;
+    char command[IRC_CHANNEL_MAX + 6];
+    SDL_snprintf(command, sizeof command, "PART %s", rooms[id].name);
+    if (link_state == ONLINE && irc_send(session, command)) rooms[id].leaving = 1;
+    else if (link_state != ONLINE) forget_room(id);
+    else append_line(id, "* Could not queue PART.");
+}
+
+static void channel_event(const IrcEvent *event)
+{
+    int id = find_room(event->channel);
+    if (event->kind == IRC_JOIN) {
+        if (irc_name_equal(pending_join, event->channel)) pending_join[0] = '\0';
+        if (id < 0) {
+            for (id = FIRST_CHANNEL; id < CONVERSATIONS && room_open(id); id++) {}
+            if (id == CONVERSATIONS) {
+                char command[IRC_CHANNEL_MAX + 6];
+                SDL_snprintf(command, sizeof command, "PART %s", event->channel);
+                irc_send(session, command);
+                return;
+            }
+            rooms[id] = (Conversation){.lines = channel_history[id - FIRST_CHANNEL], .capacity = HISTORY};
+            SDL_strlcpy(rooms[id].name, event->channel, sizeof rooms[id].name);
+            panes[id] = (Pane){.rect = room_geometry(id)};
+            append_line(id, "* You joined the channel.");
+            add_member(&rooms[id], event->actor, 0);
+        }
+        raise_pane(id, 1);
+    } else if (event->kind == IRC_JOIN_ERROR) {
+        if (irc_name_equal(pending_join, event->channel)) {
+            pending_join[0] = '\0';
+            SDL_strlcpy(list_notice, event->text, sizeof list_notice);
+        }
+        status_line(event->text);
+    } else if (id >= FIRST_CHANNEL && event->kind == IRC_PART) {
+        status_line(event->text);
+        forget_room(id);
+    } else if (id >= FIRST_CHANNEL && event->kind == IRC_TOPIC) {
+        SDL_strlcpy(rooms[id].topic, event->text, sizeof rooms[id].topic);
+    } else if (id >= FIRST_CHANNEL && event->kind == IRC_CHANNEL_MESSAGE) {
+        char line[LINE_BYTES + 68];
+        SDL_snprintf(line, sizeof line, "<%s> %s", event->actor, event->text);
+        append_line(id, line);
+    }
+}
+
+static void poll_connection(void)
+{
+    IrcEvent event;
+    for (int i = 0; i < 128 && session && irc_poll(session, &event); i++) {
+        switch (event.kind) {
+        case IRC_REGISTERING:
+            if (link_state != STOPPING) set_link(REGISTERING, event.text);
+            break;
+        case IRC_ONLINE:
+            if (link_state != STOPPING) {
+                SDL_strlcpy(confirmed_nick, event.text, sizeof confirmed_nick);
+                set_link(ONLINE, "IRC registration accepted");
+                status_line("* /list lists channels. /help shows console commands.");
+                if (stack[WINDOWS - 1] == SERVERS || active == STATUS) open_console();
+            }
+            break;
+        case IRC_NICK:
+            SDL_strlcpy(confirmed_nick, event.text, sizeof confirmed_nick);
+            status_line("* Server confirmed your nickname change.");
+            break;
+        case IRC_LINE:
+            status_line(event.text);
+            break;
+        case IRC_LIST_START:
+            list_activity = SDL_GetTicks();
+            break;
+        case IRC_LIST_ENTRY:
+            list_activity = SDL_GetTicks();
+            list_entry(&event);
+            break;
+        case IRC_LIST_END:
+            list_waiting = 0;
+            list_complete = 1;
+            break;
+        case IRC_MEMBER:
+        case IRC_NAMES_END:
+        case IRC_MEMBER_LEFT:
+        case IRC_MEMBER_RENAMED:
+            if (link_state == ONLINE) {
+                roster_event(&event);
+                if (event.kind == IRC_MEMBER_RENAMED) {
+                    int id = find_room(event.actor);
+                    if (id >= FIRST_CHANNEL && rooms[id].private_chat)
+                        SDL_strlcpy(rooms[id].name, event.text, sizeof rooms[id].name);
+                }
+            }
+            break;
+        case IRC_PRIVATE_MESSAGE:
+        case IRC_PRIVATE_ERROR:
+            if (link_state == ONLINE) private_event(&event);
+            break;
+        case IRC_JOIN:
+        case IRC_JOIN_ERROR:
+        case IRC_PART:
+        case IRC_TOPIC:
+        case IRC_CHANNEL_MESSAGE:
+            if (link_state == ONLINE) channel_event(&event);
+            break;
+        case IRC_ERROR:
+            if (link_state != STOPPING) set_link(FAILED, event.text);
+            break;
+        case IRC_STOPPED:
+            irc_free(session);
+            session = NULL;
+            *confirmed_nick = pending_join[0] = '\0';
+            list_waiting = list_complete = 0;
+            listed_count = 0;
+            filter_list();
+            for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++)
+                if (room_open(id)) forget_room(id);
+            if (link_state == STOPPING) set_link(OFFLINE, "Disconnected.");
+            else if (event.text[0]) set_link(FAILED, event.text);
+            else if (link_state != FAILED) set_link(OFFLINE, "Disconnected.");
+            break;
+        }
+    }
+    Uint32 now = SDL_GetTicks();
+    if (list_waiting && now - list_activity > 45000) {
+        list_waiting = 0;
+        SDL_strlcpy(list_notice, "The server did not finish LIST.", sizeof list_notice);
+    }
+    if (*pending_join && now - join_started > 25000) {
+        pending_join[0] = '\0';
+        SDL_strlcpy(list_notice, "No join confirmation received.", sizeof list_notice);
+        status_line("* No join confirmation received.");
+    }
+}
+
+static SDL_Rect network_row(SDL_Rect r, int index)
+{
+    return (SDL_Rect){r.x + 14, r.y + 61 + index * 29, r.w - 28, 25};
+}
+
+static SDL_Rect nick_field(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + 124, r.y + 185, r.w - 138, 25};
+}
+
+static SDL_Rect server_action(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + 14, r.y + r.h - 42, 138, 27};
+}
+
+static SDL_Rect log_button(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + r.w - 144, r.y + r.h - 42, 130, 27};
+}
+
+static void draw_button(SDL_Rect r, const char *label, int hot)
+{
+    bevel(r, hot ? SELECTED : STEEL, hot ? BLUE : LIGHT, SHADOW);
+    text(r.x + 8, r.y + (r.h - FONT_HEIGHT) / 2, label, WHITE, r.w - 16);
+}
+
+static void draw_directory(SDL_Rect r)
+{
+    int hot = pane_at(pointer) == SERVERS;
+    text(r.x + 14, r.y + 38, "IRC NETWORK", c3, 104);
+    text(r.x + 148, r.y + 38, "TLS ENDPOINT", c3, 104);
+    for (int i = 0; i < NETWORKS; i++) {
+        SDL_Rect row = network_row(r, i);
+        int selected = i == selected_network;
+        int hover = hot && !session && SDL_PointInRect(&pointer, &row);
+        bevel(row, selected || hover ? SELECTED : WELL, selected ? BLUE : c2, SHADOW);
+        text(row.x + 8, row.y + 7, selected ? ">" : "+", selected ? AMBER : c2, 8);
+        text(row.x + 23, row.y + 7, networks[i].name, selected || hover ? WHITE : c4, 104);
+        char address[40];
+        snprintf(address, sizeof address, "%s:%u", networks[i].host, networks[i].port);
+        text(row.x + 134, row.y + 7, address, selected ? BLUE : c3, row.w - 144);
+    }
+
+    SDL_Rect field = nick_field(r);
+    text(r.x + 14, field.y + 7, "Nickname", c4, 100);
+    bevel(field, WELL, SHADOW, editing_nick ? BLUE : c2);
+    text(field.x + 8, field.y + 7, *nickname ? nickname : "Required before connecting",
+         session || !*nickname ? c3 : c4, field.w - 16);
+    if (editing_nick && !session && (SDL_GetTicks() / 500) % 2 == 0)
+        box(AMBER, field.x + 8 + FONT_WIDTH * (int)strlen(nickname), field.y + 7, 1, FONT_HEIGHT);
+
+    SDL_Rect meter = {r.x + 14, r.y + 224, r.w - 28, 55};
+    bevel(meter, WELL, SHADOW, c2);
+    box(link_color(), meter.x + 10, meter.y + 13, 5, 5);
+    text(meter.x + 23, meter.y + 10, link_labels[link_state], link_color(), meter.w - 33);
+    size_t width = (size_t)(meter.w - 20) / FONT_WIDTH;
+    size_t offset = utf8_offset(link_detail, strlen(link_detail), width);
+    text(meter.x + 10, meter.y + 25, link_detail, c4, meter.w - 20);
+    text(meter.x + 10, meter.y + 39, link_detail + offset, c4, meter.w - 20);
+
+    SDL_Rect action = server_action(r), log = log_button(r);
+    const char *label = !session ? "Connect" : link_state == ONLINE ? "Disconnect" :
+                        link_state == STOPPING ? "Closing..." : "Cancel";
+    draw_button(action, label, hot && SDL_PointInRect(&pointer, &action));
+    draw_button(log, "Open console", hot && SDL_PointInRect(&pointer, &log));
+}
+
+static void submit_console(char *draft)
+{
+    char *command = draft;
+    while (*command == ' ') command++;
+    if (*command == '/') command++;
+    char *args = strchr(command, ' ');
+    size_t length = args ? (size_t)(args - command) : strlen(command);
+    while (args && *args == ' ') args++;
+    if (args && !*args) args = NULL;
+
+    int help = length == 4 && !SDL_strncasecmp(command, "help", length);
+    int join = length == 4 && !SDL_strncasecmp(command, "join", length);
+    int list = length == 4 && !SDL_strncasecmp(command, "list", length);
+    int msg = length == 3 && !SDL_strncasecmp(command, "msg", length);
+    int query = length == 5 && !SDL_strncasecmp(command, "query", length);
+    int nick = length == 4 && !SDL_strncasecmp(command, "nick", length);
+    int whois = length == 5 && !SDL_strncasecmp(command, "whois", length);
+    rooms[STATUS].scroll = 0;
+    if (help) {
+        status_line("* /list [#channel]  Open the channel list.");
+        status_line("* /join #channel   Join a channel.");
+        status_line("* /msg Nick [text] or /query Nick   Open a private chat.");
+        status_line("* /nick [nickname]  Show or change your nickname.");
+        status_line("* /whois nickname   Look up a user.");
+    } else if (nick && !args) {
+        char identity[IRC_EVENT_TEXT + 16];
+        snprintf(identity, sizeof identity, "* Nickname: %s", *confirmed_nick ? confirmed_nick : "(offline)");
+        status_line(identity);
+    } else if (list) {
+        raise_pane(CHANNELS, 1);
+        request_list(args);
+    } else if (join) {
+        request_join(args ? args : "");
+    } else if (msg || query) {
+        char target[IRC_MEMBER_BYTES];
+        size_t nick_length = args ? strcspn(args, " ") : 0;
+        if (!nick_length || nick_length >= sizeof target) {
+            status_line("* Usage: /msg Nick [message] or /query Nick");
+        } else if (link_state != ONLINE) {
+            status_line("* Connect to a server first (F2).");
+        } else {
+            memcpy(target, args, nick_length);
+            target[nick_length] = '\0';
+            int id = private_room(target, 1);
+            if (id < 0) status_line("* Could not open a private chat. Check the nickname and free a window.");
+            else if (msg) {
+                const char *message = args + nick_length;
+                while (*message == ' ') message++;
+                if (*message && !send_chat(id, message))
+                    SDL_strlcpy(drafts[id], message, sizeof drafts[id]);
+            }
+        }
+    } else if (!nick && !whois) {
+        status_line("* Unknown command. Type /help.");
+    } else if ((nick || whois) && (!args || !irc_valid_nick(args))) {
+        status_line(nick ? "* Usage: /nick nickname" : "* Usage: /whois nickname");
+    } else if (link_state != ONLINE) {
+        status_line("* Connect to a server first (F2).");
+    } else {
+        const char *verb = nick ? "NICK" : "WHOIS";
+        char wire[LINE_BYTES + 8], echo[LINE_BYTES + 10];
+        snprintf(wire, sizeof wire, "%s%s%s", verb, args ? " " : "", args ? args : "");
+        if (!irc_send(session, wire)) {
+            status_line("* Command could not be queued. Try again.");
+            return;
+        }
+        snprintf(echo, sizeof echo, "> %s", wire);
+        status_line(echo);
+    }
+    *draft = '\0';
+}
+
+static void submit(int id)
+{
+    Conversation *room = &rooms[id];
+    char *draft = drafts[id];
+    if (!*draft) return;
+    if (id == STATUS) {
+        submit_console(draft);
+        return;
+    }
+    if (!SDL_strcasecmp(draft, "/part")) {
+        part_room(id);
+    } else if (!send_chat(id, draft)) {
+        return;
+    }
+    room->scroll = 0;
+    *draft = '\0';
+}
+
+static SDL_Rect member_panel(SDL_Rect r)
+{
+    int width = member_width(r);
+    return (SDL_Rect){r.x + r.w - width - 8, r.y + 52, width, r.h - 104};
+}
+
+static SDL_Rect member_track(SDL_Rect panel)
+{
+    return (SDL_Rect){panel.x + panel.w - 13, panel.y + 19, 12, panel.h - 20};
+}
+
+static int member_rows(SDL_Rect panel)
+{
+    return (panel.h - 22) / ROW_HEIGHT;
+}
+
+static size_t member_limit(const Conversation *room, SDL_Rect panel)
+{
+    size_t rows = (size_t)member_rows(panel);
+    return room->member_count > rows ? room->member_count - rows : 0;
+}
+
+static SDL_Rect member_thumb(const Conversation *room, SDL_Rect panel)
+{
+    size_t limit = member_limit(room, panel);
+    return scrollbar_thumb(member_track(panel), room->member_count, member_rows(panel),
+                           limit - SDL_min(room->member_first, limit));
+}
+
+static void scroll_members(int id, Sint64 delta)
+{
+    Conversation *room = &rooms[id];
+    SDL_Rect panel = member_panel(panes[id].rect);
+    size_t limit = member_limit(room, panel);
+    room->member_first = (size_t)SDL_clamp((Sint64)SDL_min(room->member_first, limit) + delta, 0, (Sint64)limit);
+}
+
+static void draw_members(const Conversation *room, SDL_Rect panel)
+{
+    bevel(panel, WELL, SHADOW, c2);
+    bevel((SDL_Rect){panel.x + 1, panel.y + 1, panel.w - 2, 17}, SELECTED, c2, SHADOW);
+    char label[32];
+    SDL_snprintf(label, sizeof label, room->names_ready ? "Nicks  %zu" : "Nicks  %zu+", room->member_count);
+    text(panel.x + 8, panel.y + 4, label, BLUE, panel.w - 16);
+    size_t first = SDL_min(room->member_first, member_limit(room, panel));
+    size_t end = SDL_min(room->member_count, first + (size_t)member_rows(panel));
+    if (!room->member_count && !room->names_ready)
+        text(panel.x + 8, panel.y + 25, "Loading...", c3, panel.w - 24);
+    for (size_t i = first; i < end; i++) {
+        const Member *member = &room->members[i];
+        int y = panel.y + 20 + ROW_HEIGHT * (int)(i - first);
+        int self = irc_name_equal(member->name, confirmed_nick);
+        if (self || i % 2 == 0) box(self ? SELECTED : EVEN, panel.x + 2, y, panel.w - 16, ROW_HEIGHT);
+        char role[2] = {member->role ? member->role : self ? '>' : ' ', '\0'};
+        text(panel.x + 7, y + 3, role, member->role == '+' ? GREEN : AMBER, FONT_WIDTH);
+        text(panel.x + 19, y + 3, member->name, self ? WHITE : c4, panel.w - 37);
+    }
+    bevel(member_track(panel), TRACK, SHADOW, c2);
+    bevel(member_thumb(room, panel), STEEL, LIGHT, SHADOW);
+}
+
+static void draw_chat(int id, SDL_Rect r)
+{
+    Conversation *room = &rooms[id];
+    int columns = chat_columns(id, r);
+    SDL_Rect track = track_rect(id, r), field = composer(r), send = send_button(r);
+    static TranscriptRow rows[CONSOLE_HISTORY * WRAPPED_ROWS];
+    size_t count = transcript(room, columns, rows);
+    size_t limit = scroll_limit(count, r);
+    size_t end = count - SDL_min(room->scroll, limit);
+    size_t first = end > (size_t)chat_rows(r) ? end - chat_rows(r) : 0;
+
+    bevel((SDL_Rect){r.x + 8, r.y + 30, r.w - 16, 17}, c1, SHADOW, c2);
+    if (id == STATUS) {
+        char identity[IRC_EVENT_TEXT + 64];
+        if (*confirmed_nick)
+            snprintf(identity, sizeof identity, "Nick: %s   |   %s", confirmed_nick, networks[selected_network].name);
+        else
+            snprintf(identity, sizeof identity, "%s   |   F2 Servers", link_labels[link_state]);
+        text(r.x + 14, r.y + 33, identity, link_color(), r.w - 28);
+    } else {
+        text(r.x + 14, r.y + 33, room->private_chat ? "Private conversation" : room->leaving ? "Leaving channel..." : *room->topic ? room->topic : "No channel topic", BLUE, r.w - 28);
+    }
+    int chat_width = track.x + track.w - r.x;
+    bevel((SDL_Rect){r.x + 8, track.y, chat_width - 8, track.h}, WELL, SHADOW, c2);
+    if (id != STATUS && !room->private_chat) draw_members(room, member_panel(r));
+    int line_y = track.y + 4;
+    for (size_t i = first; i < end; i++, line_y += ROW_HEIGHT) {
+        if (i % 2 == 0) box(EVEN, r.x + 9, line_y - 1, track.x - r.x - 10, ROW_HEIGHT);
+        const char *line = rows[i].text;
+        int line_x = r.x + 15;
+        if (rows[i].first && *line == '<') {
+            const char *nick_end = strchr(line, '>');
+            if (nick_end && nick_end - line + 1 <= columns) {
+                int nick_width = (int)(nick_end - line + 1) * FONT_WIDTH;
+                text(line_x, line_y + 1, line, PINK, nick_width);
+                text(line_x + nick_width, line_y + 1, nick_end + 1, c4, columns * FONT_WIDTH - nick_width);
+                continue;
+            }
+        }
+        byte color = rows[i].first && *line == '*' ? GREEN :
+                     id == STATUS && rows[i].first && *line == '>' ? BLUE : c4;
+        text(line_x, line_y + 1, line, color, columns * FONT_WIDTH);
+    }
+    bevel(track, TRACK, SHADOW, c2);
+    bevel(scrollbar_thumb(track, count, chat_rows(r), SDL_min(room->scroll, limit)),
+          STEEL, LIGHT, SHADOW);
+
+    bevel(field, WELL, SHADOW, c2);
+    box(id == active && composer_focus ? BLUE : c2, field.x + 2, field.y + 3, 2, field.h - 6);
+    text(field.x + 8, field.y + 7, ">", BLUE, 8);
+    int input_x = field.x + 24;
+    size_t input_columns = (size_t)(send.x - input_x - 8) / FONT_WIDTH;
+    size_t length = strlen(drafts[id]), used = utf8_count(drafts[id], length);
+    size_t start = used > input_columns ? used - input_columns : 0;
+    size_t offset = utf8_offset(drafts[id], length, start);
+    const char *input = id == STATUS && !length ? "/list   /nick   /help" : drafts[id] + offset;
+    text(input_x, field.y + 7, input, length || id != STATUS ? c4 : c3, (int)input_columns * FONT_WIDTH);
+    if (id == active && composer_focus && (SDL_GetTicks() / 500) % 2 == 0)
+        box(AMBER, input_x + (int)(used - start) * FONT_WIDTH, field.y + 7, 1, FONT_HEIGHT);
+    int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &send);
+    draw_button(send, id == STATUS ? "Run" : "Send", hot);
+
+    char footer[40];
+    snprintf(footer, sizeof footer, "%zu %s%s", room->count, room->count == 1 ? "entry" : "entries",
+             room->scroll ? " / scrolled" : "");
+    text(r.x + 9, r.y + r.h - 16, footer, c3, r.w - 36);
+    if (!panes[id].maximized) {
+        SDL_Rect grip = {r.x + r.w - 16, r.y + r.h - 16, 13, 13};
+        bevel(grip, STEEL, c2, SHADOW);
+        for (int step = 0; step < 3; step++) {
+            int x = grip.x + 4 + 3 * step, y = grip.y + 10 - 3 * step;
+            box(LIGHT, x, y, 2, 1);
+            box(LIGHT, x + 1, y + 1, 1, 1);
+        }
+    }
+}
+
+static SDL_Rect filter_field(SDL_Rect r) { return (SDL_Rect){r.x + 14, r.y + 35, r.w - 245, 24}; }
+static SDL_Rect refresh_button(SDL_Rect r) { return (SDL_Rect){r.x + r.w - 219, r.y + 35, 101, 24}; }
+static SDL_Rect join_button(SDL_Rect r) { return (SDL_Rect){r.x + r.w - 107, r.y + 35, 93, 24}; }
+static int list_rows(SDL_Rect r) { return (r.h - LIST_TOP - 31) / LIST_ROW_HEIGHT; }
+
+static SDL_Rect list_track(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + r.w - 28, r.y + LIST_TOP - 1, 13,
+                      list_rows(r) * LIST_ROW_HEIGHT + 2};
+}
+
+static size_t list_scroll_limit(void)
+{
+    size_t rows = (size_t)list_rows(panes[CHANNELS].rect);
+    return match_count > rows ? match_count - rows : 0;
+}
+
+static void scroll_list(int delta)
+{
+    list_first = (size_t)SDL_clamp((int)list_first + delta, 0, (int)list_scroll_limit());
+}
+
+static SDL_Rect list_thumb(SDL_Rect r)
+{
+    return scrollbar_thumb(list_track(r), match_count, list_rows(r),
+                           list_scroll_limit() - list_first);
+}
+
+static const char *selected_channel(void)
+{
+    if (list_selected >= 0) return listed[matches[list_selected]].name;
+    return channel_filter;
+}
+
+static void draw_channel_list(SDL_Rect r)
+{
+    SDL_Rect entry = filter_field(r), refresh = refresh_button(r), join = join_button(r);
+    int hot = pane_at(pointer) == CHANNELS;
+    bevel(entry, WELL, SHADOW, editing_channel ? BLUE : c2);
+    size_t columns = (size_t)(entry.w - 24) / FONT_WIDTH;
+    size_t length = strlen(channel_filter), used = utf8_count(channel_filter, length);
+    size_t offset = utf8_offset(channel_filter, length, used > columns ? used - columns : 0);
+    text(entry.x + 9, entry.y + 7, length ? channel_filter + offset : "Filter or enter #channel",
+         length ? c4 : c3, (int)columns * FONT_WIDTH);
+    if (editing_channel && (SDL_GetTicks() / 500) % 2 == 0)
+        box(AMBER, entry.x + 9 + (int)SDL_min(used, columns) * FONT_WIDTH, entry.y + 7, 1, FONT_HEIGHT);
+    draw_button(refresh, list_waiting ? "Loading" : "Refresh", hot && SDL_PointInRect(&pointer, &refresh));
+    draw_button(join, "Join", hot && SDL_PointInRect(&pointer, &join));
+
+    int left = r.x + 17, users = r.x + 212, topic = r.x + 278;
+    bevel((SDL_Rect){r.x + 14, r.y + 70, r.w - 28, 22}, SELECTED, c2, SHADOW);
+    text(left + 8, r.y + 76, "CHANNEL", BLUE, 168);
+    text(users, r.y + 76, "USERS", BLUE, 48);
+    text(topic, r.y + 76, "TOPIC", BLUE, r.w - 293);
+    int rows = list_rows(r);
+    int list_y = r.y + LIST_TOP;
+    bevel((SDL_Rect){r.x + 14, list_y - 2, r.w - 28, LIST_ROW_HEIGHT * rows + 4}, WELL, SHADOW, c2);
+    if (!match_count)
+        text(left + 8, list_y + 10, list_waiting ? "Waiting for channel replies..." :
+             link_state != ONLINE ? "Connect to a server to load its channels." : "No matching channels.",
+             c3, r.w - 46);
+    for (int i = 0; i < rows && list_first + (size_t)i < match_count; i++) {
+        int position = (int)list_first + i;
+        const ListedChannel *row = &listed[matches[position]];
+        SDL_Rect line = {left, list_y + i * LIST_ROW_HEIGHT, r.w - 47, LIST_ROW_HEIGHT};
+        int selected = position == list_selected;
+        fill(line, selected ? SELECTED : i % 2 ? WELL : EVEN);
+        if (selected) box(AMBER, line.x, line.y + 4, 2, 11);
+        text(left + 8, line.y + 4, row->name, selected ? WHITE : c4, users - left - 12);
+        char count[16];
+        SDL_snprintf(count, sizeof count, "%u", row->users);
+        text(users, line.y + 4, count, GREEN, 64);
+        text(topic, line.y + 4, row->topic, c3, r.w - 313);
+    }
+    bevel(list_track(r), TRACK, SHADOW, c2);
+    bevel(list_thumb(r), STEEL, LIGHT, SHADOW);
+    char info[112];
+    if (*pending_join) SDL_snprintf(info, sizeof info, "Joining %.74s...", pending_join);
+    else if (*list_notice) SDL_strlcpy(info, list_notice, sizeof info);
+    else SDL_snprintf(info, sizeof info, "%zu of %zu channels%s   |   Wheel to browse",
+                      match_count, listed_count, list_waiting ? " (loading)" : "");
+    text(left + 2, r.y + r.h - 20, info, *pending_join || *list_notice ? AMBER : c3, r.w - 40);
+}
+
+static SDL_Rect preset_row(SDL_Rect r, int index)
+{
+    return (SDL_Rect){r.x + 12, r.y + 33 + index * 26, r.w - 24, 22};
+}
+
+static void draw_utility(int id, SDL_Rect r)
+{
+    if (id == SERVERS) {
+        draw_directory(r);
+    } else if (id == CHANNELS) {
+        draw_channel_list(r);
+    } else if (id == DISPLAY) {
+        for (int i = 0; i < (int)SDL_arraysize(resolutions); i++) {
+            SDL_Rect row = preset_row(r, i);
+            char size[36];
+            SDL_snprintf(size, sizeof size, "%s  %d x %d", i == display_preset ? ">" : " ",
+                         resolutions[i].x, resolutions[i].y);
+            draw_button(row, size, i == display_preset ||
+                        (pane_at(pointer) == id && SDL_PointInRect(&pointer, &row)));
+        }
+    } else if (id == MENU) {
+        for (int i = 0; i < (int)SDL_arraysize(menu_items); i++) {
+            SDL_Rect row = {r.x + 8, r.y + 31 + 26 * i, r.w - 16, 22};
+            int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &row);
+            bevel(row, hot ? SELECTED : c1, c2, SHADOW);
+            text(row.x + 8, row.y + 6, menu_items[i], c4, row.w - 16);
+        }
+    } else if (id == HELP) {
+        static const char *controls[][2] = {
+            {"Title bar", "Move / double-click to maximize"},
+            {"Lower corner", "Resize a conversation"},
+            {"Dock", "Raise / restore a window"},
+            {"Tab / Shift+Tab", "Cycle conversations"},
+            {"Wheel / scrollbar", "Browse transcript"},
+            {"F2", "Open Server Directory"},
+            {"F3", "Open server console"},
+            {"F4", "Browse channels"},
+            {"F8", "Choose desktop resolution"},
+            {"Alt+Enter", "Toggle fullscreen"},
+            {"F9", "Reset layout"},
+            {"Esc", "Quit"}
+        };
+        for (size_t i = 0; i < sizeof controls / sizeof controls[0]; i++) {
+            int y = r.y + 34 + (int)i * 22;
+            if (i % 2 == 0) box(WELL, r.x + 8, y - 4, r.w - 16, 21);
+            text(r.x + 14, y, controls[i][0], BLUE, 152);
+            text(r.x + 167, y, controls[i][1], c4, r.w - 173);
+        }
+    }
+}
+
+static void draw_pane(int id, int layer, Uint32 now)
+{
+    Pane *pane = &panes[id];
+    SDL_Rect r = pane->rect;
+    if (pane->animating) {
+        Uint32 time = now - pane->opened;
+        if (time < 180) {
+            int step = 1 + (int)(time / 20);
+            int w = r.w * step / 10, h = r.h * step / 10;
+            outline((SDL_Rect){r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h}, WHITE);
+            return;
+        }
+        pane->animating = 0;
+    }
+    fill((SDL_Rect){r.x + 5, r.y + 5, r.w, r.h}, SHADOW);
+    bevel(r, id == CLOCK ? c1 : c0, c2, SHADOW);
+    bevel((SDL_Rect){r.x + 2, r.y + 2, r.w - 4, r.h - 4}, c1, STEEL, c0);
+    int bar_width = r.w - (id < CONVERSATIONS ? 64 : id == CLOCK ? 8 : 26);
+    wgra(indexed, W, H, c_b_low, r.x + 4, r.y + 4, bar_width, id == CLOCK ? 13 : 16);
+    if (id == CLOCK) {
+        time_t instant = time(NULL);
+        const struct tm *local = localtime(&instant);
+        char clock[9] = "--:--:--";
+        if (local) strftime(clock, sizeof clock, "%H:%M:%S", local);
+        text(r.x + 24, r.y + 5, clock, WHITE, 64);
+    } else {
+        const char *caption = id == STATUS ? "Server Console" : pane_name(id);
+        if (id >= FIRST_CHANNEL && id < CONVERSATIONS) {
+            int columns = (bar_width - 12) / FONT_WIDTH;
+            int width = (int)SDL_min((size_t)columns, utf8_count(caption, strlen(caption))) * FONT_WIDTH;
+            text(r.x + 4 + (bar_width - width) / 2, r.y + 7, caption, WHITE, width);
+        } else {
+            int label_x = r.x + 4 + (bar_width - text_len((byte *)caption)) / 2;
+            title(label_x, r.y + 5, caption, WHITE);
+        }
+        int first = id < CONVERSATIONS ? MINIMIZE : CLOSE;
+        for (int control = first; control <= CLOSE; control++) {
+            SDL_Rect b = control_rect(r, control);
+            int code = control == CLOSE ? 35 : control == MINIMIZE ? 37 : pane->maximized ? 39 : 56;
+            icon(indexed, W, H, b.x, b.y, code);
+            if (pressed_id == id && pressed_control == control && SDL_PointInRect(&pointer, &b))
+                outline(b, AMBER);
+        }
+        if (id < CONVERSATIONS) draw_chat(id, r);
+        else draw_utility(id, r);
+    }
+
+    /* Dim only windows with another window above their footprint. */
+    for (int above = layer + 1; above < WINDOWS; above++) {
+        Pane *other = &panes[stack[above]];
+        if (other->visible && SDL_HasIntersection(&r, &other->rect)) {
+            for (int y = r.y; y < r.y + r.h; y++)
+                for (int x = r.x; x < r.x + r.w; x++)
+                    indexed[y * W + x] += 64;
+            break;
+        }
+    }
+    if (gesture.id == id) outline(r, gesture.mode == RESIZE_WINDOW ? AMBER : BLUE);
+}
+
+static void draw(void)
+{
+    Uint32 now = SDL_GetTicks();
+    box(DESKTOP, 0, 0, W, H);
+    for (int y = 0; y < DOCK_Y; y += 2)
+        for (int x = y % 4; x < W; x += 4) indexed[y * W + x] = STIPPLE;
+    bevel((SDL_Rect){0, 0, W, 33}, c1, c2, SHADOW);
+    title(13, 9, "DivIRC", c4);
+    box(c2, 77, 7, 1, 19);
+    draw_button(servers_button, "Servers F2",
+                pane_at(pointer) < 0 && SDL_PointInRect(&pointer, &servers_button));
+    draw_button(channels_button, "Channels F4", pane_at(pointer) < 0 && SDL_PointInRect(&pointer, &channels_button));
+    draw_button(display_button, "Display F8", pane_at(pointer) < 0 && SDL_PointInRect(&pointer, &display_button));
+    box(link_color(), 467, 14, 4, 4);
+    text(481, 11, link_state == OFFLINE ? "IRC" : networks[selected_network].name, c4, 110);
+    text(579, 11, link_labels[link_state], link_color(), SDL_min(104, W - 710));
+    for (int i = 0; i < WINDOWS; i++)
+        if (panes[stack[i]].visible) draw_pane(stack[i], i, now);
+
+    bevel((SDL_Rect){0, DOCK_Y, W, H - DOCK_Y}, c1, c2, SHADOW);
+    int ids[CONVERSATIONS + 2], count = dock_ids(ids);
+    for (int slot = 0; slot < count; slot++) {
+        SDL_Rect r = dock_button(slot);
+        int id = ids[slot];
+        int selected = id < 0 ? panes[MENU].visible : id == stack[WINDOWS - 1] && panes[id].visible;
+        int visible = id < 0 || panes[id].visible;
+        int unread = id >= FIRST_CHANNEL && id < CONVERSATIONS && rooms[id].unread;
+        bevel(r, selected ? SELECTED : c1, selected ? BLUE : c2, SHADOW);
+        text(r.x + 8, r.y + 5, id < 0 ? "+" : unread ? "!" : visible ? "*" : "-", selected || unread ? AMBER : c3, 8);
+        text(r.x + 23, r.y + 5, id < 0 ? "Desktop" : id == CHANNELS ? "Channels" : pane_name(id), visible || unread ? c4 : c3, r.w - 27);
+    }
+    if (dock_button(count - 1).x + dock_button(count - 1).w < W - 175)
+        text(W - 170, DOCK_Y + 11, "F3 Console  F9 Reset", c3, 160);
+    for (size_t i = 0; i < (size_t)W * H; i++) frame[i] = palette[indexed[i]];
+}
+
+static void toggle_maximize(int id)
+{
+    Pane *pane = &panes[id];
+    if (pane->maximized) pane->rect = pane->restore;
+    else {
+        pane->restore = pane->rect;
+        pane->rect = (SDL_Rect){2, 2, W - 4, DOCK_Y - 4};
+    }
+    pane->maximized = !pane->maximized;
+    scroll_to(id, (Sint64)rooms[id].scroll);
+}
+
+static void begin_gesture(int id, int mode, int offset)
+{
+    gesture = (Gesture){id, mode, pointer, panes[id].rect, offset};
+    SDL_CaptureMouse(SDL_TRUE);
+    if (mode == MOVE_WINDOW && move_cursor) SDL_SetCursor(move_cursor);
+}
+
+static void end_gesture(void)
+{
+    gesture.id = -1;
+    SDL_CaptureMouse(SDL_FALSE);
+    if (arrow_cursor) SDL_SetCursor(arrow_cursor);
+}
+
+static void click_desktop(SDL_Point point, int clicks)
+{
+    int ids[CONVERSATIONS + 2], count = dock_ids(ids);
+    for (int slot = 0; slot < count; slot++) {
+        SDL_Rect b = dock_button(slot);
+        if (!SDL_PointInRect(&point, &b)) continue;
+        int id = ids[slot] < 0 ? MENU : ids[slot];
+        if (id == MENU && panes[id].visible) hide_pane(id);
+        else if (id == CHANNELS) open_channels();
+        else raise_pane(id, 1);
+        return;
+    }
+
+    int id = pane_at(point);
+    if (id < 0) {
+        if (SDL_PointInRect(&point, &servers_button)) {
+            raise_pane(SERVERS, 1);
+            editing_nick = !session;
+        } else if (SDL_PointInRect(&point, &channels_button)) open_channels();
+        else if (SDL_PointInRect(&point, &display_button)) raise_pane(DISPLAY, 1);
+        return;
+    }
+    raise_pane(id, 0);
+    Pane *pane = &panes[id];
+    SDL_Rect r = pane->rect, grip = {r.x + r.w - 17, r.y + r.h - 17, 17, 17};
+    int local_y = point.y - r.y;
+    if (id != CLOCK && local_y < TITLE_HEIGHT) {
+        for (int control = id < CONVERSATIONS ? MINIMIZE : CLOSE; control <= CLOSE; control++) {
+            SDL_Rect b = control_rect(r, control);
+            if (SDL_PointInRect(&point, &b)) {
+                pressed_id = id;
+                pressed_control = control;
+                return;
+            }
+        }
+    }
+    if (local_y < TITLE_HEIGHT) {
+        if (id < CONVERSATIONS && clicks == 2) toggle_maximize(id);
+        else if (!pane->maximized) begin_gesture(id, MOVE_WINDOW, 0);
+    } else if (id < CONVERSATIONS) {
+        SDL_Rect send = send_button(r), track = track_rect(id, r);
+        SDL_Rect nick_track = member_track(member_panel(r));
+        if (!pane->maximized && SDL_PointInRect(&point, &grip))
+            begin_gesture(id, RESIZE_WINDOW, 0);
+        else if (SDL_PointInRect(&point, &send)) {
+            submit(id);
+        }
+        else if (id != STATUS && !rooms[id].private_chat && SDL_PointInRect(&point, &nick_track)) {
+            SDL_Rect panel = member_panel(r), thumb = member_thumb(&rooms[id], panel);
+            if (SDL_PointInRect(&point, &thumb)) begin_gesture(id, SCROLL_MEMBERS, point.y - thumb.y);
+            else scroll_members(id, point.y < thumb.y ? -member_rows(panel) : member_rows(panel));
+        } else if (id != STATUS && !rooms[id].private_chat && clicks == 2) {
+            SDL_Rect panel = member_panel(r);
+            int offset = point.y - panel.y - 20;
+            if (SDL_PointInRect(&point, &panel) && offset >= 0 && offset / ROW_HEIGHT < member_rows(panel)) {
+                Conversation *room = &rooms[id];
+                size_t index = SDL_min(room->member_first, member_limit(room, panel)) + (size_t)(offset / ROW_HEIGHT);
+                if (index < room->member_count && !irc_name_equal(room->members[index].name, confirmed_nick) &&
+                    private_room(room->members[index].name, 1) < 0)
+                    append_line(id, "* Could not open a private chat. Free a conversation window.");
+            }
+        } else if (SDL_PointInRect(&point, &track)) {
+            size_t count = transcript(&rooms[id], chat_columns(id, r), NULL);
+            SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(r),
+                                             SDL_min(rooms[id].scroll, scroll_limit(count, r)));
+            if (point.y >= thumb.y && point.y < thumb.y + thumb.h)
+                begin_gesture(id, SCROLL_WINDOW, point.y - thumb.y);
+            else scroll_to(id, (Sint64)rooms[id].scroll + (point.y < thumb.y ? chat_rows(r) : -chat_rows(r)));
+        }
+    } else if (id == SERVERS) {
+        SDL_Rect field = nick_field(r), action = server_action(r), log = log_button(r);
+        editing_nick = !session && SDL_PointInRect(&point, &field);
+        if (!session) {
+            for (int i = 0; i < NETWORKS; i++) {
+                SDL_Rect row = network_row(r, i);
+                if (SDL_PointInRect(&point, &row)) select_network(i);
+            }
+        }
+        if (SDL_PointInRect(&point, &action)) connection_action();
+        if (SDL_PointInRect(&point, &log)) open_console();
+    } else if (id == CHANNELS) {
+        SDL_Rect field = filter_field(r), refresh = refresh_button(r), join = join_button(r);
+        SDL_Rect track = list_track(r), thumb = list_thumb(r);
+        editing_channel = SDL_PointInRect(&point, &field);
+        if (SDL_PointInRect(&point, &refresh)) request_list(NULL);
+        else if (SDL_PointInRect(&point, &join)) request_join(selected_channel());
+        else if (SDL_PointInRect(&point, &track)) {
+            if (SDL_PointInRect(&point, &thumb)) begin_gesture(id, SCROLL_CHANNEL_LIST, point.y - thumb.y);
+            else scroll_list(point.y < thumb.y ? -list_rows(r) : list_rows(r));
+        } else if (local_y >= LIST_TOP && point.x >= r.x + 14 && point.x < r.x + r.w - 14) {
+            int row = (local_y - LIST_TOP) / LIST_ROW_HEIGHT;
+            size_t index = list_first + (size_t)row;
+            if (row < list_rows(r) && index < match_count) {
+                list_selected = (int)index;
+                if (clicks == 2) request_join(selected_channel());
+            }
+        }
+    } else if (id == DISPLAY) {
+        for (int i = 0; i < (int)SDL_arraysize(resolutions); i++) {
+            SDL_Rect row = preset_row(r, i);
+            if (SDL_PointInRect(&point, &row)) requested_preset = i;
+        }
+    } else if (id == MENU && point.x >= r.x + 8 && point.x < r.x + r.w - 8 && local_y >= 31) {
+        int row = (local_y - 31) / 26;
+        if (row < (int)SDL_arraysize(menu_items) && (local_y - 31) % 26 < 22) {
+            if (row == (int)SDL_arraysize(menu_targets)) reset_layout();
+            else if (menu_targets[row] == CHANNELS) open_channels();
+            else {
+                raise_pane(menu_targets[row], 1);
+                if (menu_targets[row] == SERVERS) editing_nick = !session;
+            }
+        }
+    }
+}
+
+static void move_pointer(void)
+{
+    int id = gesture.id;
+    if (id < 0) return;
+    SDL_Rect start = gesture.rect;
+    SDL_Rect *r = &panes[id].rect;
+    int dx = pointer.x - gesture.mouse.x, dy = pointer.y - gesture.mouse.y;
+    if (gesture.mode == MOVE_WINDOW) {
+        r->x = SDL_clamp(start.x + dx, 0, W - r->w);
+        r->y = SDL_clamp(start.y + dy, 0, DOCK_Y - r->h);
+    } else if (gesture.mode == RESIZE_WINDOW) {
+        r->w = SDL_clamp(start.w + dx, MIN_WIDTH, W - r->x);
+        r->h = SDL_clamp(start.h + dy, MIN_HEIGHT, DOCK_Y - r->y);
+        scroll_to(id, (Sint64)rooms[id].scroll);
+    } else if (gesture.mode == SCROLL_MEMBERS) {
+        SDL_Rect panel = member_panel(*r), track = member_track(panel), thumb = member_thumb(&rooms[id], panel);
+        int travel = track.h - 4 - thumb.h;
+        if (travel > 0) {
+            int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
+            rooms[id].member_first = member_limit(&rooms[id], panel) * (size_t)from_top / (size_t)travel;
+        }
+    } else if (gesture.mode == SCROLL_CHANNEL_LIST) {
+        SDL_Rect track = list_track(*r), thumb = list_thumb(*r);
+        int travel = track.h - 4 - thumb.h;
+        if (travel > 0) {
+            int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
+            list_first = list_scroll_limit() * (size_t)from_top / (size_t)travel;
+        }
+    } else {
+        SDL_Rect track = track_rect(id, *r);
+        size_t count = transcript(&rooms[id], chat_columns(id, *r), NULL);
+        SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(*r), 0);
+        int travel = track.h - 4 - thumb.h;
+        if (travel > 0) {
+            int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
+            scroll_to(id, (Sint64)scroll_limit(count, *r) * (travel - from_top) / travel);
+        }
+    }
+}
+
+static int handle_event(SDL_Window *window, const SDL_Event *event)
+{
+    char *draft = drafts[active];
+    switch (event->type) {
+    case SDL_QUIT:
+        return 0;
+    case SDL_WINDOWEVENT:
+        if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            end_gesture();
+            pressed_id = -1;
+            pointer = (SDL_Point){-1, -1};
+        }
+        if (event->window.event == SDL_WINDOWEVENT_LEAVE && gesture.id < 0)
+            pointer = (SDL_Point){-1, -1};
+        break;
+    case SDL_MOUSEMOTION:
+        pointer = (SDL_Point){event->motion.x, event->motion.y};
+        move_pointer();
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+        if (event->button.button == SDL_BUTTON_LEFT) {
+            pointer = (SDL_Point){event->button.x, event->button.y};
+            click_desktop(pointer, event->button.clicks);
+        }
+        break;
+    case SDL_MOUSEBUTTONUP:
+        if (event->button.button == SDL_BUTTON_LEFT) {
+            pointer = (SDL_Point){event->button.x, event->button.y};
+            end_gesture();
+            int id = pressed_id;
+            pressed_id = -1;
+            if (id >= 0 && pane_at(pointer) == id) {
+                SDL_Rect b = control_rect(panes[id].rect, pressed_control);
+                if (SDL_PointInRect(&pointer, &b)) {
+                    if (pressed_control == MAXIMIZE) toggle_maximize(id);
+                    else if (pressed_control == CLOSE && id >= FIRST_CHANNEL && id < CONVERSATIONS) part_room(id);
+                    else hide_pane(id);
+                }
+            }
+        }
+        break;
+    case SDL_MOUSEWHEEL: {
+        int id = pane_at(pointer);
+        Sint64 step = event->wheel.y;
+        if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) step = -step;
+        if (id == CHANNELS) scroll_list((int)SDL_clamp(-3 * step, -LIST_LIMIT, LIST_LIMIT));
+        else if (id >= 0 && id < CONVERSATIONS) {
+            SDL_Rect panel = member_panel(panes[id].rect);
+            if (id != STATUS && !rooms[id].private_chat && SDL_PointInRect(&pointer, &panel)) scroll_members(id, -3 * step);
+            else scroll_to(id, (Sint64)rooms[id].scroll + 3 * step);
+        }
+        break;
+    }
+    case SDL_TEXTINPUT: {
+        if (editing_nick && !session) {
+            char candidate[IRC_NICK_MAX + 1];
+            int length = snprintf(candidate, sizeof candidate, "%s%s", nickname, event->text.text);
+            if (length > 0 && length <= IRC_NICK_MAX && irc_valid_nick(candidate))
+                memcpy(nickname, candidate, (size_t)length + 1);
+            break;
+        }
+        if (editing_channel) {
+            size_t length = strlen(channel_filter), added = strlen(event->text.text);
+            if (length + added < sizeof channel_filter && utf8_valid(event->text.text, added, 0)) {
+                memcpy(channel_filter + length, event->text.text, added + 1);
+                filter_list();
+            }
+            break;
+        }
+        if (!composer_focus) break;
+        size_t length = strlen(draft), added = strlen(event->text.text);
+        if (length + added < LINE_BYTES - sizeof "<you> " &&
+            utf8_valid(event->text.text, added, 0))
+            memcpy(draft + length, event->text.text, added + 1);
+        break;
+    }
+    case SDL_KEYDOWN:
+        switch (event->key.keysym.sym) {
+        case SDLK_ESCAPE:
+            return 0;
+        case SDLK_F1:
+            if (!event->key.repeat) raise_pane(HELP, 1);
+            break;
+        case SDLK_F4:
+            if (!event->key.repeat) open_channels();
+            break;
+        case SDLK_F8:
+            if (!event->key.repeat) raise_pane(DISPLAY, 1);
+            break;
+        case SDLK_F3:
+            if (!event->key.repeat) open_console();
+            break;
+        case SDLK_F2:
+            if (!event->key.repeat) {
+                raise_pane(SERVERS, 1);
+                editing_nick = !session;
+            }
+            break;
+        case SDLK_UP:
+        case SDLK_DOWN:
+            if (stack[WINDOWS - 1] == SERVERS && panes[SERVERS].visible && !session) {
+                int step = event->key.keysym.sym == SDLK_UP ? NETWORKS - 1 : 1;
+                select_network((selected_network + step) % NETWORKS);
+            }
+            break;
+        case SDLK_PAGEUP:
+        case SDLK_PAGEDOWN:
+            if (stack[WINDOWS - 1] == CHANNELS)
+                scroll_list(list_rows(panes[CHANNELS].rect) *
+                            (event->key.keysym.sym == SDLK_PAGEUP ? -1 : 1));
+            break;
+        case SDLK_a:
+            if (editing_channel && (event->key.keysym.mod & KMOD_CTRL)) {
+                channel_filter[0] = '\0';
+                filter_list();
+            }
+            if (editing_nick && !session && (event->key.keysym.mod & KMOD_CTRL))
+                nickname[0] = '\0';
+            break;
+        case SDLK_F9:
+            if (!event->key.repeat) {
+                end_gesture();
+                reset_layout();
+            }
+            break;
+        case SDLK_TAB:
+            if (!event->key.repeat) {
+                int step = event->key.keysym.mod & KMOD_SHIFT ? CONVERSATIONS - 1 : 1;
+                int next = (active + step) % CONVERSATIONS;
+                while (!room_open(next)) next = (next + step) % CONVERSATIONS;
+                raise_pane(next, 1);
+            }
+            break;
+        case SDLK_BACKSPACE:
+            if (editing_nick && !session && *nickname) nickname[strlen(nickname) - 1] = '\0';
+            else if (editing_channel) {
+                channel_filter[utf8_prev(channel_filter, strlen(channel_filter))] = '\0';
+                filter_list();
+            } else if (composer_focus) draft[utf8_prev(draft, strlen(draft))] = '\0';
+            break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+            if (event->key.repeat) break;
+            if (event->key.keysym.mod & KMOD_ALT) {
+                if (!display_toggle_fullscreen(window)) SDL_Log("%s", SDL_GetError());
+            } else if (stack[WINDOWS - 1] == SERVERS && panes[SERVERS].visible) {
+                connection_action();
+            } else if (stack[WINDOWS - 1] == CHANNELS && panes[CHANNELS].visible) {
+                request_join(selected_channel());
+            } else if (composer_focus) submit(active);
+            break;
+        default:
+            break;
+        }
+        break;
+    default:
+        break;
+    }
+    return 1;
+}
+
+static SDL_Texture *create_texture(SDL_Renderer *renderer)
+{
+    SDL_Texture *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                            SDL_TEXTUREACCESS_STREAMING, W, H);
+    if (texture && !display_configure(renderer, texture)) {
+        SDL_DestroyTexture(texture);
+        return NULL;
+    }
+    return texture;
+}
+
+static int change_resolution(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **texture, int preset)
+{
+    int old_w = W, old_h = H;
+    W = resolutions[preset].x;
+    H = resolutions[preset].y;
+    SDL_Texture *next = create_texture(renderer);
+    if (!next) {
+        W = old_w;
+        H = old_h;
+        display_configure(renderer, *texture);
+        return 0;
+    }
+    SDL_DestroyTexture(*texture);
+    *texture = next;
+    display_preset = preset;
+    end_gesture();
+    pressed_id = -1;
+    for (int id = 0; id < WINDOWS; id++) {
+        Pane *pane = &panes[id];
+        SDL_Rect *r = pane->maximized ? &pane->restore : &pane->rect;
+        r->w = SDL_min(r->w, W);
+        r->h = SDL_min(r->h, DOCK_Y);
+        r->x = SDL_clamp(r->x, 0, W - r->w);
+        r->y = SDL_clamp(r->y, 0, DOCK_Y - r->h);
+        if (pane->maximized) pane->rect = (SDL_Rect){2, 2, W - 4, DOCK_Y - 4};
+        if (id == CLOCK && r->x == old_w - r->w - 18) r->x = W - r->w - 18;
+    }
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP))
+        SDL_SetWindowSize(window, W, H);
+    return 1;
+}
+
+static int present(SDL_Renderer *renderer, SDL_Texture *texture)
+{
+    poll_connection();
+    draw();
+    if (SDL_UpdateTexture(texture, NULL, frame, W * sizeof frame[0]) ||
+        SDL_RenderClear(renderer) || SDL_RenderCopy(renderer, texture, NULL, NULL))
+        return 0;
+    SDL_RenderPresent(renderer);
+    return 1;
+}
+
+static void smoke_mouse(SDL_Window *window, Uint32 type, int x, int y)
+{
+    SDL_Event event = {.button = {.type = type, .button = SDL_BUTTON_LEFT, .x = x, .y = y}};
+    if (type == SDL_MOUSEMOTION)
+        event = (SDL_Event){.motion = {.type = type, .x = x, .y = y}};
+    handle_event(window, &event);
+}
+
+static void smoke_click(SDL_Window *window, SDL_Rect r)
+{
+    smoke_mouse(window, SDL_MOUSEBUTTONDOWN, r.x + 3, r.y + 3);
+    smoke_mouse(window, SDL_MOUSEBUTTONUP, r.x + 3, r.y + 3);
+}
+
+static void smoke_drag(SDL_Window *window, int x, int y, int dx, int dy)
+{
+    smoke_mouse(window, SDL_MOUSEBUTTONDOWN, x, y);
+    smoke_mouse(window, SDL_MOUSEMOTION, x + dx, y + dy);
+    smoke_mouse(window, SDL_MOUSEBUTTONUP, x + dx, y + dy);
+}
+
+static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **texture)
+{
+    SDL_Rect original = panes[STATUS].rect;
+    smoke_drag(window, original.x + 46, original.y + 8, 24, 16);
+    SDL_Rect moved = panes[STATUS].rect;
+    if (moved.x != original.x + 24 || moved.y != original.y + 16) return 0;
+    smoke_drag(window, moved.x + moved.w - 8, moved.y + moved.h - 8, 20, -120);
+    SDL_Rect resized = panes[STATUS].rect;
+    if (resized.w != moved.w + 20 || resized.h != moved.h - 120) return 0;
+
+    smoke_click(window, control_rect(resized, MAXIMIZE));
+    if (!panes[STATUS].maximized || !change_resolution(window, renderer, texture, 3) ||
+        W != 1280 || H != 720 || panes[STATUS].rect.w != W - 4 || !present(renderer, *texture)) return 0;
+    if (!change_resolution(window, renderer, texture, 0) || W != 800 ||
+        !present(renderer, *texture) || !change_resolution(window, renderer, texture, DEFAULT_PRESET)) return 0;
+    smoke_click(window, control_rect(panes[STATUS].rect, MAXIMIZE));
+    if (!SDL_RectEquals(&panes[STATUS].rect, &resized)) return 0;
+
+    SDL_Event event = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_F2}};
+    handle_event(window, &event);
+    if (!panes[SERVERS].visible || !editing_nick || *nickname || !present(renderer, *texture)) return 0;
+    smoke_click(window, server_action(panes[SERVERS].rect));
+    if (session || link_state != FAILED || !editing_nick) return 0;
+    SDL_Event input = {.text.type = SDL_TEXTINPUT};
+    strcpy(input.text.text, "bad nick");
+    handle_event(window, &input);
+    if (*nickname || irc_valid_nick("bad\r\nNICK other")) return 0;
+    strcpy(input.text.text, "DivTest");
+    handle_event(window, &input);
+    if (strcmp(nickname, "DivTest")) return 0;
+
+    event.key.keysym.sym = SDLK_F4;
+    handle_event(window, &event);
+    if (!panes[CHANNELS].visible || !editing_channel) return 0;
+    IrcEvent row = {.kind = IRC_LIST_ENTRY, .users = 23, .text = "Test topic", .channel = "#first"};
+    list_entry(&row);
+    strcpy(row.channel, "#other");
+    list_entry(&row);
+    strcpy(input.text.text, "fir");
+    handle_event(window, &input);
+    if (listed_count != 2 || match_count != 1 || strcmp(listed[matches[0]].name, "#first")) return 0;
+    SDL_Rect r = panes[CHANNELS].rect;
+    smoke_click(window, (SDL_Rect){r.x + 19, r.y + LIST_TOP, 40, LIST_ROW_HEIGHT});
+    if (strcmp(selected_channel(), "#first") || !present(renderer, *texture)) return 0;
+
+    IrcEvent join = {.kind = IRC_JOIN, .channel = "#first"};
+    channel_event(&join);
+    int id = find_room("#FIRST");
+    if (id < FIRST_CHANNEL || !panes[id].visible || active != id || !present(renderer, *texture)) return 0;
+    join.kind = IRC_PART;
+    channel_event(&join);
+    return !room_open(id) && active == STATUS && present(renderer, *texture);
+}
+
+static SDL_Cursor *create_div_cursor(const byte *sprite, int height, int hotspot_x)
+{
+    Uint32 pixels[14 * 16];
+    for (int i = 0; i < 14 * height; i++)
+        pixels[i] = sprite[i] ? palette[sprite[i]] : 0;
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormatFrom(
+        pixels, 14, height, 32, 14 * sizeof pixels[0], SDL_PIXELFORMAT_ARGB8888);
+    if (!surface) return NULL;
+    SDL_Cursor *cursor = SDL_CreateColorCursor(surface, hotspot_x, 1);
+    SDL_FreeSurface(surface);
+    return cursor;
+}
+
+int main(int argc, char **argv)
+{
+    int smoke = argc == 2 && !strcmp(argv[1], "--smoke-test");
+    if (argc != 1 && !smoke) {
+        fprintf(stderr, "Usage: %s [--smoke-test]\n", argv[0]);
+        return 2;
+    }
+    if (SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    int result = 1;
+    const char *error = NULL;
+    SDL_Renderer *renderer = NULL;
+    SDL_Texture *texture = NULL;
+    SDL_Window *window = SDL_CreateWindow("DivIRC", SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED, W, H, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!window) goto done;
+    SDL_SetWindowMinimumSize(window, 640, 400);
+    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    if (!renderer) goto done;
+    texture = create_texture(renderer);
+    if (!texture) goto done;
+    if (!graphics_init()) {
+        error = "Unable to load the DivSeed bitmap fonts from assets beside the executable";
+        goto done;
+    }
+    graphics_palette(palette);
+    reset_layout();
+
+    if (smoke) {
+        if (!smoke_test(window, renderer, &texture)) {
+            error = "Desktop smoke test failed";
+            goto done;
+        }
+    } else {
+        arrow_cursor = create_div_cursor(icon_1, 14, 1);
+        move_cursor = create_div_cursor(icon_2, 16, 2);
+        if (arrow_cursor) SDL_SetCursor(arrow_cursor);
+        SDL_StartTextInput();
+        if (!present(renderer, texture)) goto done;
+        SDL_Event event;
+        for (;;) {
+            if (!SDL_WaitEventTimeout(&event, 33)) {
+                if (!present(renderer, texture)) goto done;
+                continue;
+            }
+            if (!handle_event(window, &event)) break;
+            if (requested_preset >= 0) {
+                if (requested_preset != display_preset &&
+                    !change_resolution(window, renderer, &texture, requested_preset))
+                    status_line("* Could not change desktop resolution.");
+                requested_preset = -1;
+            }
+            if (event.type == SDL_RENDER_DEVICE_RESET) {
+                SDL_DestroyTexture(texture);
+                texture = create_texture(renderer);
+                if (!texture) goto done;
+            }
+            if (!present(renderer, texture)) goto done;
+        }
+    }
+    result = 0;
+
+done:
+    irc_free(session);
+    SDL_free(listed);
+    for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++) SDL_free(rooms[id].members);
+    if (result) fprintf(stderr, "DivIRC: %s\n", error ? error : SDL_GetError());
+    SDL_StopTextInput();
+    if (arrow_cursor || move_cursor) SDL_SetCursor(SDL_GetDefaultCursor());
+    if (arrow_cursor) SDL_FreeCursor(arrow_cursor);
+    if (move_cursor) SDL_FreeCursor(move_cursor);
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return result;
+}
