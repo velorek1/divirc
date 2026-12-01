@@ -4,6 +4,8 @@ A desktop IRC client in C and SDL2 using Divseed's indexed graphics, bitmap
 fonts, floating windows, and nearest-neighbor display scaling. See [NOTICE](NOTICE)
 for attribution.
 
+![DivIRC desktop showing the floating quit dialog](docs/divirc-desktop.png)
+
 ## Build and run
 
 Requires C11, Make, pkg-config, SDL2 2.0.18+, GLib/GIO, a GIO TLS backend,
