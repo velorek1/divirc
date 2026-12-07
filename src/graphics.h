@@ -31,6 +31,11 @@ void wtexc(byte *, int, int, int, byte *, int, int, byte, int, byte);
 
 int graphics_init(void);
 void graphics_palette(Uint32 palette[256]);
+static inline int graphics_font_height(int width)
+{
+    return (width * FONT_HEIGHT + FONT_WIDTH / 2) / FONT_WIDTH;
+}
+void graphics_text_scaled(byte *, int, int, const char *, byte, size_t, int);
 void graphics_text(byte *pixels, int x, int y, const char *text, byte color, size_t columns);
 
 #endif

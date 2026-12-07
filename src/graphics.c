@@ -95,12 +95,33 @@ static const byte *bitmap(uint32_t cp)
     return editor_font + '?' * FONT_WIDTH * FONT_HEIGHT;
 }
 
-void graphics_text(byte *pixels, int x, int y, const char *text, byte color, size_t columns)
+void graphics_text_scaled(byte *pixels, int x, int y, const char *text, byte color,
+                          size_t columns, int width)
 {
     size_t offset = 0, length = strlen(text);
+    int height = graphics_font_height(width);
     for (size_t column = 0; column < columns && offset < length; column++) {
-        uint32_t cp = utf8_decode(text, length, &offset);
-        wtexc(pixels, UI_WIDTH, UI_WIDTH, UI_HEIGHT, (byte *)bitmap(cp),
-              x + (int)column * FONT_WIDTH, y, FONT_WIDTH, FONT_HEIGHT, color);
+        const byte *glyph = bitmap(utf8_decode(text, length, &offset));
+        int left = x + (int)column * width;
+        if (width == FONT_WIDTH) {
+            wtexc(pixels, UI_WIDTH, UI_WIDTH, UI_HEIGHT, (byte *)glyph,
+                  left, y, FONT_WIDTH, FONT_HEIGHT, color);
+            continue;
+        }
+        for (int row = 0; row < height; row++) {
+            int py = y + row;
+            if (py < 0 || py >= UI_HEIGHT) continue;
+            const byte *source = glyph + (2 * row + 1) * FONT_HEIGHT / (2 * height) * FONT_WIDTH;
+            for (int col = 0; col < width; col++) {
+                int px = left + col;
+                if (px >= 0 && px < UI_WIDTH && source[(2 * col + 1) * FONT_WIDTH / (2 * width)])
+                    pixels[py * UI_WIDTH + px] = color;
+            }
+        }
     }
+}
+
+void graphics_text(byte *pixels, int x, int y, const char *text, byte color, size_t columns)
+{
+    graphics_text_scaled(pixels, x, y, text, color, columns, FONT_WIDTH);
 }

@@ -14,7 +14,8 @@
 enum { CONVERSATIONS = 7, HISTORY = 256, CONSOLE_HISTORY = 2048,
        LINE_BYTES = IRC_EVENT_TEXT, MIN_WIDTH = 320, MIN_HEIGHT = 164,
        ROW_HEIGHT = 16, TITLE_HEIGHT = 24,
-       MIN_CHAT_COLUMNS = 16, WRAPPED_ROWS = (LINE_BYTES + MIN_CHAT_COLUMNS - 1) / MIN_CHAT_COLUMNS };
+       MIN_ZOOM_WIDTH = 6, MAX_ZOOM_WIDTH = 16, MIN_MEMBER_WIDTH = 116,
+       MIN_CHAT_COLUMNS = (MIN_WIDTH - MIN_MEMBER_WIDTH - 52) / MAX_ZOOM_WIDTH, WRAPPED_ROWS = (LINE_BYTES + MIN_CHAT_COLUMNS - 1) / MIN_CHAT_COLUMNS };
 enum { WELL = 5, DESKTOP, STIPPLE, BLUE, GREEN, AMBER, SHADOW, STEEL,
        LIGHT, WHITE, SELECTED, TRACK = 40, EVEN, PINK };
 enum { STATUS, FIRST_CHANNEL, CHANNELS = CONVERSATIONS, CLOCK, MENU, HELP, SERVERS, DISPLAY, WINDOWS };
@@ -90,7 +91,7 @@ typedef struct {
     char name[IRC_CHANNEL_MAX + 1], topic[IRC_EVENT_TEXT];
     char (*lines)[LINE_BYTES];
     size_t capacity, count, next, scroll;
-    int leaving, private_chat, unread;
+    int leaving, private_chat, unread, font_width;
     Member *members;
     size_t member_count, member_capacity, member_first;
     char selected_member[IRC_MEMBER_BYTES];
@@ -121,6 +122,8 @@ static InputPosition server_positions[SERVER_PORT + 1] = {
 };
 static InputPosition filter_position, draft_positions[CONVERSATIONS];
 static Uint32 last_input_change;
+static char zoom_shortcut;
+static int list_font = FONT_WIDTH, help_font = FONT_WIDTH, help_first;
 static char drafts[CONVERSATIONS][LINE_BYTES];
 static byte indexed[UI_MAX_WIDTH * UI_MAX_HEIGHT];
 static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
@@ -152,7 +155,8 @@ static SDL_Point quit_offset;
 static Uint32 quit_opened;
 static int pressed_id = -1, pressed_control = -1;
 static int composer_focus = 1;
-static SDL_Cursor *arrow_cursor, *move_cursor;
+static SDL_Window *pointer_window;
+static int system_cursor = -1;
 
 static int room_open(int id)
 {
@@ -212,6 +216,11 @@ static void bevel(SDL_Rect r, byte body, byte top, byte bottom)
     box(top, r.x, r.y + 1, 1, r.h - 1);
     box(bottom, r.x + 1, r.y + r.h - 1, r.w - 1, 1);
     box(bottom, r.x + r.w - 1, r.y + 1, 1, r.h - 1);
+}
+
+static void scaled_text(int x, int y, const char *s, byte color, int width, int font)
+{
+    if (width >= font) graphics_text_scaled(indexed, x, y, s, color, (size_t)width / font, font);
 }
 
 static void text(int x, int y, const char *s, byte color, int width)
@@ -311,7 +320,7 @@ static SDL_Rect send_button(SDL_Rect r)
 
 static int member_width(SDL_Rect r)
 {
-    return SDL_clamp(r.w / 4, 116, 190);
+    return SDL_clamp(r.w / 4, MIN_MEMBER_WIDTH, 190);
 }
 
 static SDL_Rect track_rect(int id, SDL_Rect r)
@@ -320,14 +329,24 @@ static SDL_Rect track_rect(int id, SDL_Rect r)
     return (SDL_Rect){r.x + r.w - 20 - inset, r.y + 52, 12, r.h - 104};
 }
 
-static int chat_columns(int id, SDL_Rect r)
+static int chat_font_width(int id)
 {
-    return (track_rect(id, r).x - r.x - 26) / FONT_WIDTH;
+    return rooms[id].font_width ? rooms[id].font_width : FONT_WIDTH;
 }
 
-static int chat_rows(SDL_Rect r)
+static int chat_row_height(int id)
 {
-    return (r.h - 112) / ROW_HEIGHT;
+    return graphics_font_height(chat_font_width(id)) + ROW_HEIGHT - FONT_HEIGHT;
+}
+
+static int chat_columns(int id, SDL_Rect r)
+{
+    return (track_rect(id, r).x - r.x - 26) / chat_font_width(id);
+}
+
+static int chat_rows(int id, SDL_Rect r)
+{
+    return (r.h - 112) / chat_row_height(id);
 }
 
 static size_t transcript(const Conversation *room, int columns, TranscriptRow rows[])
@@ -347,16 +366,16 @@ static size_t transcript(const Conversation *room, int columns, TranscriptRow ro
     return count;
 }
 
-static size_t scroll_limit(size_t count, SDL_Rect r)
+static size_t scroll_limit(int id, size_t count, SDL_Rect r)
 {
-    size_t visible = (size_t)chat_rows(r);
+    size_t visible = (size_t)chat_rows(id, r);
     return count > visible ? count - visible : 0;
 }
 
 static void scroll_to(int id, Sint64 position)
 {
     SDL_Rect r = panes[id].rect;
-    size_t limit = scroll_limit(transcript(&rooms[id], chat_columns(id, r), NULL), r);
+    size_t limit = scroll_limit(id, transcript(&rooms[id], chat_columns(id, r), NULL), r);
     rooms[id].scroll = (size_t)SDL_clamp(position, 0, (Sint64)limit);
 }
 
@@ -924,10 +943,10 @@ static SDL_Rect port_field(SDL_Rect r)
 }
 
 static void draw_input_value(int x, int y, int width, const char *value, const char *placeholder,
-                             InputPosition *position, int focused, byte color)
+                             InputPosition *position, int focused, byte color, int font_width)
 {
     size_t length = strlen(value);
-    size_t columns = (size_t)width / FONT_WIDTH;
+    size_t columns = (size_t)width / font_width;
     size_t caret = SDL_min(position->caret, length);
     size_t first = SDL_min(position->first, caret);
     size_t total = utf8_count(value, length);
@@ -938,9 +957,10 @@ static void draw_input_value(int x, int y, int width, const char *value, const c
         visible = columns;
     }
     position->first = first;
-    text(x, y, length ? value + first : placeholder, length ? color : c3, width);
+    graphics_text_scaled(indexed, x, y, length ? value + first : placeholder,
+                         length ? color : c3, columns, font_width);
     if (focused && (SDL_GetTicks() - last_input_change) % 1000 < 500)
-        box(AMBER, x + FONT_WIDTH * (int)visible, y, 1, FONT_HEIGHT);
+        box(AMBER, x + font_width * (int)visible, y, 1, graphics_font_height(font_width));
 }
 
 static void server_input(SDL_Rect field, const char *value, const char *placeholder, int id)
@@ -948,7 +968,7 @@ static void server_input(SDL_Rect field, const char *value, const char *placehol
     int focused = server_field == id;
     bevel(field, WELL, SHADOW, focused ? BLUE : c2);
     draw_input_value(field.x + 8, field.y + 7, field.w - 16, value, placeholder,
-                     &server_positions[id], focused && !session, session ? c3 : c4);
+                     &server_positions[id], focused && !session, session ? c3 : c4, FONT_WIDTH);
 }
 
 static SDL_Rect server_action(SDL_Rect r)
@@ -1123,21 +1143,23 @@ static SDL_Rect member_track(SDL_Rect panel)
     return (SDL_Rect){panel.x + panel.w - 13, panel.y + 19, 12, panel.h - 20};
 }
 
-static int member_rows(SDL_Rect panel)
+static int member_rows(int id, SDL_Rect panel)
 {
-    return (panel.h - 22) / ROW_HEIGHT;
+    return (panel.h - 22) / chat_row_height(id);
 }
 
-static size_t member_limit(const Conversation *room, SDL_Rect panel)
+static size_t member_limit(int id, SDL_Rect panel)
 {
-    size_t rows = (size_t)member_rows(panel);
+    const Conversation *room = &rooms[id];
+    size_t rows = (size_t)member_rows(id, panel);
     return room->member_count > rows ? room->member_count - rows : 0;
 }
 
-static SDL_Rect member_thumb(const Conversation *room, SDL_Rect panel)
+static SDL_Rect member_thumb(int id, SDL_Rect panel)
 {
-    size_t limit = member_limit(room, panel);
-    return scrollbar_thumb(member_track(panel), room->member_count, member_rows(panel),
+    const Conversation *room = &rooms[id];
+    size_t limit = member_limit(id, panel);
+    return scrollbar_thumb(member_track(panel), room->member_count, member_rows(id, panel),
                            limit - SDL_min(room->member_first, limit));
 }
 
@@ -1149,8 +1171,8 @@ static const Member *member_at(int id, SDL_Point point)
     SDL_Rect track = member_track(panel);
     int offset = point.y - panel.y - 20;
     if (!SDL_PointInRect(&point, &panel) || point.x >= track.x ||
-        offset < 0 || offset / ROW_HEIGHT >= member_rows(panel)) return NULL;
-    size_t index = SDL_min(room->member_first, member_limit(room, panel)) + (size_t)(offset / ROW_HEIGHT);
+        offset < 0 || offset / chat_row_height(id) >= member_rows(id, panel)) return NULL;
+    size_t index = SDL_min(room->member_first, member_limit(id, panel)) + (size_t)(offset / chat_row_height(id));
     return index < room->member_count ? &room->members[index] : NULL;
 }
 
@@ -1158,47 +1180,50 @@ static void scroll_members(int id, Sint64 delta)
 {
     Conversation *room = &rooms[id];
     SDL_Rect panel = member_panel(panes[id].rect);
-    size_t limit = member_limit(room, panel);
+    size_t limit = member_limit(id, panel);
     room->member_first = (size_t)SDL_clamp((Sint64)SDL_min(room->member_first, limit) + delta, 0, (Sint64)limit);
 }
 
-static void draw_members(const Conversation *room, SDL_Rect panel)
+static void draw_members(int id, SDL_Rect panel)
 {
+    const Conversation *room = &rooms[id];
+    int font = chat_font_width(id), row_height = chat_row_height(id);
     bevel(panel, WELL, SHADOW, c2);
     bevel((SDL_Rect){panel.x + 1, panel.y + 1, panel.w - 2, 17}, SELECTED, c2, SHADOW);
     char label[32];
     SDL_snprintf(label, sizeof label, room->names_ready ? "Nicks  %zu" : "Nicks  %zu+", room->member_count);
     text(panel.x + 8, panel.y + 4, label, BLUE, panel.w - 16);
-    size_t first = SDL_min(room->member_first, member_limit(room, panel));
-    size_t end = SDL_min(room->member_count, first + (size_t)member_rows(panel));
+    size_t first = SDL_min(room->member_first, member_limit(id, panel));
+    size_t end = SDL_min(room->member_count, first + (size_t)member_rows(id, panel));
     if (!room->member_count && !room->names_ready)
         text(panel.x + 8, panel.y + 25, "Loading...", c3, panel.w - 24);
     for (size_t i = first; i < end; i++) {
         const Member *member = &room->members[i];
-        int y = panel.y + 20 + ROW_HEIGHT * (int)(i - first);
+        int y = panel.y + 20 + row_height * (int)(i - first);
         int self = irc_name_equal(member->name, confirmed_nick);
         int selected = irc_name_equal(member->name, room->selected_member);
         if (selected || self || i % 2 == 0)
-            box(selected ? SELECTED : self ? c1 : EVEN, panel.x + 2, y, panel.w - 16, ROW_HEIGHT);
-        if (selected) box(AMBER, panel.x + 2, y + 3, 2, ROW_HEIGHT - 6);
+            box(selected ? SELECTED : self ? c1 : EVEN, panel.x + 2, y, panel.w - 16, row_height);
+        if (selected) box(AMBER, panel.x + 2, y + 3, 2, row_height - 6);
         char role[2] = {member->role ? member->role : self ? '>' : ' ', '\0'};
-        text(panel.x + 7, y + 3, role, member->role == '+' ? GREEN : AMBER, FONT_WIDTH);
-        text(panel.x + 19, y + 3, member->name, selected || self ? WHITE : c4, panel.w - 37);
+        scaled_text(panel.x + 7, y + 2, role, member->role == '+' ? GREEN : AMBER, font, font);
+        scaled_text(panel.x + 11 + font, y + 2, member->name, selected || self ? WHITE : c4, panel.w - 27 - font, font);
     }
     bevel(member_track(panel), TRACK, SHADOW, c2);
-    bevel(member_thumb(room, panel), STEEL, LIGHT, SHADOW);
+    bevel(member_thumb(id, panel), STEEL, LIGHT, SHADOW);
 }
 
 static void draw_chat(int id, SDL_Rect r)
 {
     Conversation *room = &rooms[id];
     int columns = chat_columns(id, r);
+    int font_width = chat_font_width(id), row_height = chat_row_height(id);
     SDL_Rect track = track_rect(id, r), field = composer(r), send = send_button(r);
     static TranscriptRow rows[CONSOLE_HISTORY * WRAPPED_ROWS];
     size_t count = transcript(room, columns, rows);
-    size_t limit = scroll_limit(count, r);
+    size_t limit = scroll_limit(id, count, r);
     size_t end = count - SDL_min(room->scroll, limit);
-    size_t first = end > (size_t)chat_rows(r) ? end - chat_rows(r) : 0;
+    size_t first = end > (size_t)chat_rows(id, r) ? end - chat_rows(id, r) : 0;
 
     bevel((SDL_Rect){r.x + 8, r.y + 30, r.w - 16, 17}, c1, SHADOW, c2);
     if (id == STATUS) {
@@ -1213,36 +1238,38 @@ static void draw_chat(int id, SDL_Rect r)
     }
     int chat_width = track.x + track.w - r.x;
     bevel((SDL_Rect){r.x + 8, track.y, chat_width - 8, track.h}, WELL, SHADOW, c2);
-    if (id != STATUS && !room->private_chat) draw_members(room, member_panel(r));
+    if (id != STATUS && !room->private_chat) draw_members(id, member_panel(r));
     int line_y = track.y + 4;
-    for (size_t i = first; i < end; i++, line_y += ROW_HEIGHT) {
-        if (i % 2 == 0) box(EVEN, r.x + 9, line_y - 1, track.x - r.x - 10, ROW_HEIGHT);
+    for (size_t i = first; i < end; i++, line_y += row_height) {
+        if (i % 2 == 0) box(EVEN, r.x + 9, line_y - 1, track.x - r.x - 10, row_height);
         const char *line = rows[i].text;
         int line_x = r.x + 15;
         if (rows[i].first && *line == '<') {
             const char *nick_end = strchr(line, '>');
-            if (nick_end && nick_end - line + 1 <= columns) {
-                int nick_width = (int)(nick_end - line + 1) * FONT_WIDTH;
-                text(line_x, line_y + 1, line, PINK, nick_width);
-                text(line_x + nick_width, line_y + 1, nick_end + 1, c4, columns * FONT_WIDTH - nick_width);
+            size_t nick_columns = nick_end ? utf8_count(line, (size_t)(nick_end - line + 1)) : 0;
+            if (nick_columns && nick_columns <= (size_t)columns) {
+                graphics_text_scaled(indexed, line_x, line_y + 1, line, PINK, nick_columns, font_width);
+                graphics_text_scaled(indexed, line_x + (int)nick_columns * font_width, line_y + 1,
+                                     nick_end + 1, c4, (size_t)columns - nick_columns, font_width);
                 continue;
             }
         }
         byte color = rows[i].first && *line == '*' ? GREEN :
                      id == STATUS && rows[i].first && *line == '>' ? BLUE : c4;
-        text(line_x, line_y + 1, line, color, columns * FONT_WIDTH);
+        graphics_text_scaled(indexed, line_x, line_y + 1, line, color, (size_t)columns, font_width);
     }
     bevel(track, TRACK, SHADOW, c2);
-    bevel(scrollbar_thumb(track, count, chat_rows(r), SDL_min(room->scroll, limit)),
+    bevel(scrollbar_thumb(track, count, chat_rows(id, r), SDL_min(room->scroll, limit)),
           STEEL, LIGHT, SHADOW);
 
     bevel(field, WELL, SHADOW, c2);
     box(id == active && composer_focus ? BLUE : c2, field.x + 2, field.y + 3, 2, field.h - 6);
     text(field.x + 8, field.y + 7, ">", BLUE, 8);
     int input_x = field.x + 24;
-    draw_input_value(input_x, field.y + 7, send.x - input_x - 8,
+    int input_y = field.y + (field.h - graphics_font_height(font_width)) / 2;
+    draw_input_value(input_x, input_y, send.x - input_x - 8,
                      drafts[id], id == STATUS ? "/list   /nick   /help" : "",
-                     &draft_positions[id], id == active && composer_focus, c4);
+                     &draft_positions[id], id == active && composer_focus, c4, font_width);
     int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &send);
     draw_button(send, id == STATUS ? "Run" : "Send", hot);
 
@@ -1264,12 +1291,13 @@ static void draw_chat(int id, SDL_Rect r)
 static SDL_Rect filter_field(SDL_Rect r) { return (SDL_Rect){r.x + 14, r.y + 35, r.w - 245, 24}; }
 static SDL_Rect refresh_button(SDL_Rect r) { return (SDL_Rect){r.x + r.w - 219, r.y + 35, 101, 24}; }
 static SDL_Rect join_button(SDL_Rect r) { return (SDL_Rect){r.x + r.w - 107, r.y + 35, 93, 24}; }
-static int list_rows(SDL_Rect r) { return (r.h - LIST_TOP - 31) / LIST_ROW_HEIGHT; }
+static int list_row_height(void) { return LIST_ROW_HEIGHT - FONT_HEIGHT + graphics_font_height(list_font); }
+static int list_rows(SDL_Rect r) { return (r.h - LIST_TOP - 31) / list_row_height(); }
 
 static SDL_Rect list_track(SDL_Rect r)
 {
     return (SDL_Rect){r.x + r.w - 28, r.y + LIST_TOP - 1, 13,
-                      list_rows(r) * LIST_ROW_HEIGHT + 2};
+                      list_rows(r) * list_row_height() + 2};
 }
 
 static size_t list_scroll_limit(void)
@@ -1300,20 +1328,20 @@ static void draw_channel_list(SDL_Rect r)
     SDL_Rect entry = filter_field(r), refresh = refresh_button(r), join = join_button(r);
     int hot = pane_at(pointer) == CHANNELS;
     bevel(entry, WELL, SHADOW, editing_channel ? BLUE : c2);
-    draw_input_value(entry.x + 9, entry.y + 7, entry.w - 24,
+    draw_input_value(entry.x + 9, entry.y + (entry.h - graphics_font_height(list_font)) / 2, entry.w - 24,
                      channel_filter, "Filter or enter #channel",
-                     &filter_position, editing_channel, c4);
+                     &filter_position, editing_channel, c4, list_font);
     draw_button(refresh, list_waiting ? "Loading" : "Refresh", hot && SDL_PointInRect(&pointer, &refresh));
     draw_button(join, "Join", hot && SDL_PointInRect(&pointer, &join));
 
-    int left = r.x + 17, users = r.x + 212, topic = r.x + 278;
+    int left = r.x + 17, users = r.x + 212, topic = users + SDL_max(66, list_font * 5 + 8);
     bevel((SDL_Rect){r.x + 14, r.y + 70, r.w - 28, 22}, SELECTED, c2, SHADOW);
     text(left + 8, r.y + 76, "CHANNEL", BLUE, 168);
     text(users, r.y + 76, "USERS", BLUE, 48);
     text(topic, r.y + 76, "TOPIC", BLUE, r.w - 293);
     int rows = list_rows(r);
     int list_y = r.y + LIST_TOP;
-    bevel((SDL_Rect){r.x + 14, list_y - 2, r.w - 28, LIST_ROW_HEIGHT * rows + 4}, WELL, SHADOW, c2);
+    bevel((SDL_Rect){r.x + 14, list_y - 2, r.w - 28, list_row_height() * rows + 4}, WELL, SHADOW, c2);
     if (!match_count)
         text(left + 8, list_y + 10, list_waiting ? "Waiting for channel replies..." :
              link_state != ONLINE ? "Connect to a server to load its channels." : "No matching channels.",
@@ -1321,15 +1349,15 @@ static void draw_channel_list(SDL_Rect r)
     for (int i = 0; i < rows && list_first + (size_t)i < match_count; i++) {
         int position = (int)list_first + i;
         const ListedChannel *row = &listed[matches[position]];
-        SDL_Rect line = {left, list_y + i * LIST_ROW_HEIGHT, r.w - 47, LIST_ROW_HEIGHT};
+        SDL_Rect line = {left, list_y + i * list_row_height(), r.w - 47, list_row_height()};
         int selected = position == list_selected;
         fill(line, selected ? SELECTED : i % 2 ? WELL : EVEN);
         if (selected) box(AMBER, line.x, line.y + 4, 2, 11);
-        text(left + 8, line.y + 4, row->name, selected ? WHITE : c4, users - left - 12);
+        scaled_text(left + 8, line.y + 4, row->name, selected ? WHITE : c4, users - left - 12, list_font);
         char count[16];
         SDL_snprintf(count, sizeof count, "%u", row->users);
-        text(users, line.y + 4, count, GREEN, 64);
-        text(topic, line.y + 4, row->topic, c3, r.w - 313);
+        scaled_text(users, line.y + 4, count, GREEN, topic - users - 5, list_font);
+        scaled_text(topic, line.y + 4, row->topic, c3, r.x + r.w - 35 - topic, list_font);
     }
     bevel(list_track(r), TRACK, SHADOW, c2);
     bevel(list_thumb(r), STEEL, LIGHT, SHADOW);
@@ -1344,6 +1372,81 @@ static void draw_channel_list(SDL_Rect r)
 static SDL_Rect preset_row(SDL_Rect r, int index)
 {
     return (SDL_Rect){r.x + 12, r.y + 33 + index * 26, r.w - 24, 22};
+}
+
+static const char *controls[][2] = {
+    {"Title bar", "Move / double-click to maximize"},
+    {"Lower corner", "Resize a conversation"},
+    {"Dock", "Raise / restore a window"},
+    {"Tab / Shift+Tab", "Cycle conversations"},
+    {"Wheel / scrollbar", "Browse transcript"},
+    {"F2", "Open Server Directory"},
+    {"F3", "Open server console"},
+    {"F4", "Browse channels"},
+    {"F8", "Choose desktop resolution"},
+    {"Alt+Enter", "Toggle fullscreen"},
+    {"F9", "Reset layout"},
+    {"Ctrl+Plus / Minus", "Zoom text in this window"},
+    {"Esc", "Confirm quit"}
+};
+
+static int help_visible(SDL_Rect r)
+{
+    return (r.h - 38) / (graphics_font_height(help_font) + 10);
+}
+
+static int help_columns(SDL_Rect r)
+{
+    return (r.w - 190) / help_font;
+}
+
+static int help_total(SDL_Rect r)
+{
+    int columns = help_columns(r), key_columns = 144 / help_font, rows = 0;
+    for (size_t i = 0; i < SDL_arraysize(controls); i++) {
+        int key_rows = ((int)strlen(controls[i][0]) + key_columns - 1) / key_columns;
+        int detail_rows = ((int)strlen(controls[i][1]) + columns - 1) / columns;
+        rows += SDL_max(key_rows, detail_rows);
+    }
+    return rows;
+}
+
+static void scroll_help(int step)
+{
+    SDL_Rect r = panes[HELP].rect;
+    help_first = SDL_clamp(help_first + step, 0, SDL_max(0, help_total(r) - help_visible(r)));
+}
+
+static SDL_Rect help_track(SDL_Rect r)
+{
+    return (SDL_Rect){r.x + r.w - 20, r.y + 29, 12,
+                      help_visible(r) * (graphics_font_height(help_font) + 10)};
+}
+
+static void draw_help(SDL_Rect r)
+{
+    int visible = help_visible(r), columns = help_columns(r), key_columns = 144 / help_font;
+    int row_height = graphics_font_height(help_font) + 10;
+    int position = 0, last = SDL_max(0, help_total(r) - visible);
+    SDL_Rect track = help_track(r);
+    for (size_t i = 0; i < SDL_arraysize(controls); i++) {
+        const char *description = controls[i][1];
+        const char *key = controls[i][0];
+        size_t length = strlen(description), key_length = strlen(key);
+        for (size_t offset = 0, key_offset = 0; offset < length || key_offset < key_length;
+             offset += (size_t)columns, key_offset += (size_t)key_columns, position++) {
+            if (position < help_first || position >= help_first + visible) continue;
+            int y = r.y + 29 + (position - help_first) * row_height;
+            box(i % 2 ? EVEN : WELL, r.x + 8, y, r.w - 30, row_height);
+            if (key_offset < key_length)
+                scaled_text(r.x + 14, y + 5, key + key_offset, BLUE, key_columns * help_font, help_font);
+            if (offset < length)
+                scaled_text(r.x + 164, y + 5, description + offset, c4, columns * help_font, help_font);
+        }
+    }
+    bevel(track, TRACK, SHADOW, c2);
+    bevel(scrollbar_thumb(track, (size_t)help_total(r), visible, (size_t)(last - help_first)),
+          STEEL, LIGHT, SHADOW);
 }
 
 static void draw_utility(int id, SDL_Rect r)
@@ -1369,26 +1472,7 @@ static void draw_utility(int id, SDL_Rect r)
             text(row.x + 8, row.y + 6, menu_items[i], c4, row.w - 16);
         }
     } else if (id == HELP) {
-        static const char *controls[][2] = {
-            {"Title bar", "Move / double-click to maximize"},
-            {"Lower corner", "Resize a conversation"},
-            {"Dock", "Raise / restore a window"},
-            {"Tab / Shift+Tab", "Cycle conversations"},
-            {"Wheel / scrollbar", "Browse transcript"},
-            {"F2", "Open Server Directory"},
-            {"F3", "Open server console"},
-            {"F4", "Browse channels"},
-            {"F8", "Choose desktop resolution"},
-            {"Alt+Enter", "Toggle fullscreen"},
-            {"F9", "Reset layout"},
-            {"Esc", "Confirm quit"}
-        };
-        for (size_t i = 0; i < sizeof controls / sizeof controls[0]; i++) {
-            int y = r.y + 34 + (int)i * 22;
-            if (i % 2 == 0) box(WELL, r.x + 8, y - 4, r.w - 16, 21);
-            text(r.x + 14, y, controls[i][0], BLUE, 152);
-            text(r.x + 167, y, controls[i][1], c4, r.w - 173);
-        }
+        draw_help(r);
     }
 }
 
@@ -1604,7 +1688,6 @@ static void draw(void)
         text(W - 170, DOCK_Y + 11, "F3 Console  F9 Reset", c3, 160);
     draw_member_menu();
     draw_quit_dialog(now);
-    for (size_t i = 0; i < (size_t)W * H; i++) frame[i] = palette[indexed[i]];
 }
 
 static void toggle_maximize(int id)
@@ -1623,14 +1706,12 @@ static void begin_gesture(int id, int mode, int offset)
 {
     gesture = (Gesture){id, mode, pointer, panes[id].rect, offset};
     SDL_CaptureMouse(SDL_TRUE);
-    if (mode == MOVE_WINDOW && move_cursor) SDL_SetCursor(move_cursor);
 }
 
 static void end_gesture(void)
 {
     gesture.id = -1;
     SDL_CaptureMouse(SDL_FALSE);
-    if (arrow_cursor) SDL_SetCursor(arrow_cursor);
 }
 
 static void click_desktop(SDL_Point point, int clicks)
@@ -1682,20 +1763,20 @@ static void click_desktop(SDL_Point point, int clicks)
             submit(id);
         }
         else if (id != STATUS && !rooms[id].private_chat && SDL_PointInRect(&point, &nick_track)) {
-            SDL_Rect panel = member_panel(r), thumb = member_thumb(&rooms[id], panel);
+            SDL_Rect panel = member_panel(r), thumb = member_thumb(id, panel);
             if (SDL_PointInRect(&point, &thumb)) begin_gesture(id, SCROLL_MEMBERS, point.y - thumb.y);
-            else scroll_members(id, point.y < thumb.y ? -member_rows(panel) : member_rows(panel));
+            else scroll_members(id, point.y < thumb.y ? -member_rows(id, panel) : member_rows(id, panel));
         } else if (member) {
             SDL_strlcpy(rooms[id].selected_member, member->name, sizeof rooms[id].selected_member);
             if (clicks == 2 && !irc_name_equal(member->name, confirmed_nick) && private_room(member->name, 1) < 0)
                 append_line(id, "* Could not open a private chat. Free a conversation window.");
         } else if (SDL_PointInRect(&point, &track)) {
             size_t count = transcript(&rooms[id], chat_columns(id, r), NULL);
-            SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(r),
-                                             SDL_min(rooms[id].scroll, scroll_limit(count, r)));
+            SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(id, r),
+                                             SDL_min(rooms[id].scroll, scroll_limit(id, count, r)));
             if (point.y >= thumb.y && point.y < thumb.y + thumb.h)
                 begin_gesture(id, SCROLL_WINDOW, point.y - thumb.y);
-            else scroll_to(id, (Sint64)rooms[id].scroll + (point.y < thumb.y ? chat_rows(r) : -chat_rows(r)));
+            else scroll_to(id, (Sint64)rooms[id].scroll + (point.y < thumb.y ? chat_rows(id, r) : -chat_rows(id, r)));
         }
     } else if (id == SERVERS) {
         SDL_Rect field = nick_field(r), action = server_action(r), log = log_button(r);
@@ -1727,12 +1808,21 @@ static void click_desktop(SDL_Point point, int clicks)
             if (SDL_PointInRect(&point, &thumb)) begin_gesture(id, SCROLL_CHANNEL_LIST, point.y - thumb.y);
             else scroll_list(point.y < thumb.y ? -list_rows(r) : list_rows(r));
         } else if (local_y >= LIST_TOP && point.x >= r.x + 14 && point.x < r.x + r.w - 14) {
-            int row = (local_y - LIST_TOP) / LIST_ROW_HEIGHT;
+            int row = (local_y - LIST_TOP) / list_row_height();
             size_t index = list_first + (size_t)row;
             if (row < list_rows(r) && index < match_count) {
                 list_selected = (int)index;
                 if (clicks == 2) request_join(selected_channel());
             }
+        }
+    } else if (id == HELP) {
+        SDL_Rect track = help_track(r);
+        if (SDL_PointInRect(&point, &track)) {
+            int visible = help_visible(r), total = help_total(r);
+            int last = SDL_max(0, total - visible);
+            SDL_Rect thumb = scrollbar_thumb(track, (size_t)total, visible, (size_t)(last - help_first));
+            if (point.y < thumb.y) scroll_help(-visible);
+            else if (point.y >= thumb.y + thumb.h) scroll_help(visible);
         }
     } else if (id == DISPLAY) {
         for (int i = 0; i < (int)SDL_arraysize(resolutions); i++) {
@@ -1766,11 +1856,11 @@ static void move_pointer(void)
         r->w = SDL_clamp(start.w + dx, MIN_WIDTH, W - r->x);
         r->h = SDL_clamp(start.h + dy, MIN_HEIGHT, DOCK_Y - r->y);
     } else if (gesture.mode == SCROLL_MEMBERS) {
-        SDL_Rect panel = member_panel(*r), track = member_track(panel), thumb = member_thumb(&rooms[id], panel);
+        SDL_Rect panel = member_panel(*r), track = member_track(panel), thumb = member_thumb(id, panel);
         int travel = track.h - 4 - thumb.h;
         if (travel > 0) {
             int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
-            rooms[id].member_first = member_limit(&rooms[id], panel) * (size_t)from_top / (size_t)travel;
+            rooms[id].member_first = member_limit(id, panel) * (size_t)from_top / (size_t)travel;
         }
     } else if (gesture.mode == SCROLL_CHANNEL_LIST) {
         SDL_Rect track = list_track(*r), thumb = list_thumb(*r);
@@ -1782,11 +1872,11 @@ static void move_pointer(void)
     } else {
         SDL_Rect track = track_rect(id, *r);
         size_t count = transcript(&rooms[id], chat_columns(id, *r), NULL);
-        SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(*r), 0);
+        SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(id, *r), 0);
         int travel = track.h - 4 - thumb.h;
         if (travel > 0) {
             int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
-            scroll_to(id, (Sint64)scroll_limit(count, *r) * (travel - from_top) / travel);
+            scroll_to(id, (Sint64)scroll_limit(id, count, *r) * (travel - from_top) / travel);
         }
     }
 }
@@ -1857,7 +1947,6 @@ static int handle_quit_dialog(const SDL_Event *event)
                     quit_offset = (SDL_Point){pointer.x - quit_window.x, pointer.y - quit_window.y};
                     quit_dragging = 1;
                     SDL_CaptureMouse(SDL_TRUE);
-                    if (move_cursor) SDL_SetCursor(move_cursor);
                 }
             } else if (quit_dragging) {
                 move_quit_dialog();
@@ -2006,6 +2095,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         Sint64 step = event->wheel.y;
         if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) step = -step;
         if (id == CHANNELS) scroll_list((int)SDL_clamp(-3 * step, -LIST_LIMIT, LIST_LIMIT));
+        else if (id == HELP) scroll_help((int)SDL_clamp(-3 * step, -100, 100));
         else if (id >= 0 && id < CONVERSATIONS) {
             SDL_Rect panel = member_panel(panes[id].rect);
             if (id != STATUS && !rooms[id].private_chat && SDL_PointInRect(&pointer, &panel)) scroll_members(id, -3 * step);
@@ -2014,9 +2104,18 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         break;
     }
     case SDL_TEXTINPUT:
-        if (!*member_menu_nick) insert_input(focused_input(), event->text.text);
+        if (!*member_menu_nick &&
+            !(zoom_shortcut && !event->text.text[1] &&
+              (event->text.text[0] == zoom_shortcut ||
+               (zoom_shortcut == '+' && event->text.text[0] == '='))))
+            insert_input(focused_input(), event->text.text);
+        zoom_shortcut = 0;
+        break;
+    case SDL_KEYUP:
+        zoom_shortcut = 0;
         break;
     case SDL_KEYDOWN:
+        zoom_shortcut = 0;
         if (*member_menu_nick && event->key.keysym.sym != SDLK_ESCAPE) break;
         switch (event->key.keysym.sym) {
         case SDLK_ESCAPE:
@@ -2065,6 +2164,9 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
             if (stack[WINDOWS - 1] == CHANNELS)
                 scroll_list(list_rows(panes[CHANNELS].rect) *
                             (event->key.keysym.sym == SDLK_PAGEUP ? -1 : 1));
+            else if (stack[WINDOWS - 1] == HELP)
+                scroll_help(help_visible(panes[HELP].rect) *
+                            (event->key.keysym.sym == SDLK_PAGEUP ? -1 : 1));
             break;
         case SDLK_a:
             if (event->key.keysym.mod & KMOD_CTRL) {
@@ -2097,6 +2199,28 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
                 int next = (active + step) % CONVERSATIONS;
                 while (!room_open(next)) next = (next + step) % CONVERSATIONS;
                 raise_pane(next, 1);
+            }
+            break;
+        case SDLK_PLUS:
+        case SDLK_EQUALS:
+        case SDLK_KP_PLUS:
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:
+            if (event->key.keysym.mod & KMOD_CTRL) {
+                int id = stack[WINDOWS - 1];
+                int step = event->key.keysym.sym == SDLK_MINUS || event->key.keysym.sym == SDLK_KP_MINUS ? -1 : 1;
+                if (composer_focus && panes[active].visible) {
+                    rooms[active].font_width = SDL_clamp(chat_font_width(active) + step, MIN_ZOOM_WIDTH, MAX_ZOOM_WIDTH);
+                    scroll_to(active, (Sint64)rooms[active].scroll);
+                    if (active != STATUS && !rooms[active].private_chat) scroll_members(active, 0);
+                } else if (id == CHANNELS && panes[id].visible) {
+                    list_font = SDL_clamp(list_font + step, MIN_ZOOM_WIDTH, MAX_ZOOM_WIDTH);
+                    scroll_list(0);
+                } else if (id == HELP && panes[id].visible) {
+                    help_font = SDL_clamp(help_font + step, MIN_ZOOM_WIDTH, MAX_ZOOM_WIDTH);
+                    scroll_help(0);
+                } else break;
+                zoom_shortcut = step < 0 ? '-' : '+';
             }
             break;
         case SDLK_LEFT:
@@ -2196,10 +2320,30 @@ static int change_resolution(SDL_Window *window, SDL_Renderer *renderer, SDL_Tex
     return 1;
 }
 
+static void draw_pointer(SDL_Renderer *renderer)
+{
+    if (!pointer_window) return;
+    int x, y;
+    float logical_x, logical_y;
+    SDL_GetMouseState(&x, &y);
+    SDL_RenderWindowToLogical(renderer, x, y, &logical_x, &logical_y);
+    int inside = SDL_GetMouseFocus() == pointer_window &&
+                 logical_x >= 0 && logical_y >= 0 && logical_x < W && logical_y < H;
+    int visibility = inside ? SDL_DISABLE : SDL_ENABLE;
+    if (system_cursor != visibility && SDL_ShowCursor(visibility) >= 0)
+        system_cursor = visibility;
+    if (inside) {
+        int moving = quit_dragging || (gesture.id >= 0 && gesture.mode == MOVE_WINDOW);
+        icon(indexed, W, H, (int)logical_x - (moving ? 2 : 1), (int)logical_y - 1, moving ? 2 : 1);
+    }
+}
+
 static int present(SDL_Renderer *renderer, SDL_Texture *texture)
 {
     poll_connection();
     draw();
+    draw_pointer(renderer);
+    for (size_t i = 0; i < (size_t)W * H; i++) frame[i] = palette[indexed[i]];
     if (SDL_UpdateTexture(texture, NULL, frame, W * sizeof frame[0]) ||
         SDL_RenderClear(renderer) || SDL_RenderCopy(renderer, texture, NULL, NULL))
         return 0;
@@ -2321,6 +2465,16 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     smoke_click(window, (SDL_Rect){r.x + 19, r.y + LIST_TOP, 40, LIST_ROW_HEIGHT});
     if (strcmp(selected_channel(), "#first") || !present(renderer, *texture)) return 0;
 
+    SDL_Event utility_zoom = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_PLUS, .keysym.mod = KMOD_CTRL}};
+    for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &utility_zoom);
+    if (list_font != MAX_ZOOM_WIDTH || !present(renderer, *texture)) return 0;
+    smoke_click(window, (SDL_Rect){r.x + 19, r.y + LIST_TOP, 40, list_row_height()});
+    if (strcmp(selected_channel(), "#first")) return 0;
+    raise_pane(HELP, 0);
+    for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &utility_zoom);
+    scroll_help(100);
+    if (help_font != MAX_ZOOM_WIDTH || help_first <= 0 || !present(renderer, *texture)) return 0;
+
     IrcEvent join = {.kind = IRC_JOIN, .channel = "#first"};
     channel_event(&join);
     int id = find_room("#FIRST");
@@ -2337,6 +2491,17 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     strcpy(input.text.text, "ñ");
     handle_event(window, &input);
     if (strcmp(drafts[id], "añz") || draft_positions[id].caret != 3) return 0;
+    SDL_Event zoom = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_EQUALS, .keysym.mod = KMOD_CTRL}};
+    for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &zoom);
+    if (chat_font_width(id) != MAX_ZOOM_WIDTH || chat_font_width(STATUS) != FONT_WIDTH ||
+        !present(renderer, *texture)) return 0;
+    strcpy(input.text.text, "=");
+    size_t draft_length = strlen(drafts[id]);
+    handle_event(window, &input);
+    if (strlen(drafts[id]) != draft_length) return 0;
+    zoom.key.keysym.sym = SDLK_KP_MINUS;
+    for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &zoom);
+    if (chat_font_width(id) != MIN_ZOOM_WIDTH || !present(renderer, *texture)) return 0;
     add_member(&rooms[id], "TestNick", '@');
     SDL_Rect panel = member_panel(panes[id].rect);
     smoke_click(window, (SDL_Rect){panel.x + 22, panel.y + 21, 40, ROW_HEIGHT});
@@ -2383,19 +2548,6 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     return !handle_event(window, &event);
 }
 
-static SDL_Cursor *create_div_cursor(const byte *sprite, int height, int hotspot_x)
-{
-    Uint32 pixels[14 * 16];
-    for (int i = 0; i < 14 * height; i++)
-        pixels[i] = sprite[i] ? palette[sprite[i]] : 0;
-    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormatFrom(
-        pixels, 14, height, 32, 14 * sizeof pixels[0], SDL_PIXELFORMAT_ARGB8888);
-    if (!surface) return NULL;
-    SDL_Cursor *cursor = SDL_CreateColorCursor(surface, hotspot_x, 1);
-    SDL_FreeSurface(surface);
-    return cursor;
-}
-
 int main(int argc, char **argv)
 {
     int smoke = argc == 2 && !strcmp(argv[1], "--smoke-test");
@@ -2412,11 +2564,13 @@ int main(int argc, char **argv)
     const char *error = NULL;
     SDL_Renderer *renderer = NULL;
     SDL_Texture *texture = NULL;
+    int previous_cursor = -1;
     SDL_Window *window = SDL_CreateWindow("DivIRC", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, W, H, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!window) goto done;
     SDL_SetWindowMinimumSize(window, 640, 400);
-    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) goto done;
     texture = create_texture(renderer);
@@ -2435,19 +2589,24 @@ int main(int argc, char **argv)
         }
     } else {
         load_custom_server();
-        arrow_cursor = create_div_cursor(icon_1, 14, 1);
-        move_cursor = create_div_cursor(icon_2, 16, 2);
-        if (arrow_cursor) SDL_SetCursor(arrow_cursor);
+        pointer_window = window;
+        previous_cursor = system_cursor = SDL_ShowCursor(SDL_QUERY);
+        SDL_RendererInfo renderer_info = {0};
+        SDL_GetRendererInfo(renderer, &renderer_info);
+        int synchronized = (renderer_info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
         SDL_StartTextInput();
         if (!present(renderer, texture)) goto done;
+        Uint32 last_frame = SDL_GetTicks();
         SDL_Event event;
         for (;;) {
-            if (!SDL_WaitEventTimeout(&event, 33)) {
-                if (!present(renderer, texture)) goto done;
-                continue;
-            }
             int device_reset = 0;
-            if (!handle_event_batch(window, event, &device_reset)) break;
+            if (SDL_WaitEventTimeout(&event, 33)) {
+                if (!synchronized) {
+                    Uint32 elapsed = SDL_GetTicks() - last_frame;
+                    if (elapsed < 16) SDL_Delay(16 - elapsed);
+                }
+                if (!handle_event_batch(window, event, &device_reset)) break;
+            }
             if (requested_preset >= 0) {
                 if (requested_preset != display_preset &&
                     !change_resolution(window, renderer, &texture, requested_preset))
@@ -2460,6 +2619,7 @@ int main(int argc, char **argv)
                 if (!texture) goto done;
             }
             if (!present(renderer, texture)) goto done;
+            last_frame = SDL_GetTicks();
         }
     }
     result = 0;
@@ -2470,9 +2630,7 @@ done:
     for (int id = FIRST_CHANNEL; id < CONVERSATIONS; id++) SDL_free(rooms[id].members);
     if (result) fprintf(stderr, "DivIRC: %s\n", error ? error : SDL_GetError());
     SDL_StopTextInput();
-    if (arrow_cursor || move_cursor) SDL_SetCursor(SDL_GetDefaultCursor());
-    if (arrow_cursor) SDL_FreeCursor(arrow_cursor);
-    if (move_cursor) SDL_FreeCursor(move_cursor);
+    if (previous_cursor >= 0 && previous_cursor != system_cursor) SDL_ShowCursor(previous_cursor);
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
