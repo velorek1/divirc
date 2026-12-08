@@ -21,7 +21,7 @@ enum { WELL = 5, DESKTOP, STIPPLE, BLUE, GREEN, AMBER, SHADOW, STEEL,
        LIGHT, WHITE, SELECTED, TRACK = 40, EVEN, PINK };
 enum { STATUS, FIRST_CHANNEL, CHANNELS = CONVERSATIONS, CLOCK, MENU, HELP, SERVERS, DISPLAY, WINDOWS };
 enum { LIST_LIMIT = 20000, LIST_ROW_HEIGHT = 19, LIST_TOP = 100 };
-enum { MOVE_WINDOW, RESIZE_WINDOW, SCROLL_WINDOW, SCROLL_CHANNEL_LIST, SCROLL_MEMBERS };
+enum { MOVE_WINDOW, RESIZE_WINDOW, SCROLL_WINDOW, SCROLL_CHANNEL_LIST, SCROLL_MEMBERS, SCROLL_HELP };
 enum { MINIMIZE, MAXIMIZE, CLOSE };
 typedef enum { OFFLINE, CONNECTING, REGISTERING, ONLINE, STOPPING, FAILED } LinkState;
 
@@ -139,11 +139,12 @@ static const char *titles[WINDOWS] = {
     [STATUS] = "Status", [CHANNELS] = "Channel List", [CLOCK] = "Clock", [MENU] = "Desktop",
     [HELP] = "Desktop controls", [SERVERS] = "Server Directory", [DISPLAY] = "Display"
 };
-enum { MENU_RESET = 5, MENU_SOUND, MENU_EXIT };
-static const char *menu_items[] = {"Servers   F2", "Channels  F4", "Display   F8", "Clock", "Desktop controls",
-                                  "Reset layout", NULL, "Exit DivIRC"};
+enum { MENU_HELP = 3, MENU_CLOCK, MENU_SOUND, MENU_RESET, MENU_EXIT };
+static const char *menu_items[] = {"Servers   F2", "Channels  F4", "Display   F8", "Desktop Controls", "Clock",
+                                  NULL, "Reset Layout", "Exit DivIRC"};
 static int sounds_enabled = 1;
-static const int menu_targets[] = {SERVERS, CHANNELS, DISPLAY, CLOCK, HELP};
+static int clock_theme;
+static const int menu_targets[] = {SERVERS, CHANNELS, DISPLAY, HELP, CLOCK};
 static Pane panes[WINDOWS];
 /* Back to front. Stable IDs keep a room's history and draft with its window. */
 static int stack[WINDOWS];
@@ -175,6 +176,7 @@ static SDL_Rect room_geometry(int id)
 
 static void reset_layout(void)
 {
+    clock_theme = 0;
     for (int id = 0; id < WINDOWS; id++) {
         stack[id] = id;
         SDL_Rect r = defaults[id];
@@ -1461,10 +1463,15 @@ static int help_total(SDL_Rect r)
     return rows;
 }
 
+static int help_limit(SDL_Rect r)
+{
+    return SDL_max(0, help_total(r) - help_visible(r));
+}
+
 static void scroll_help(int step)
 {
     SDL_Rect r = panes[HELP].rect;
-    help_first = SDL_clamp(help_first + step, 0, SDL_max(0, help_total(r) - help_visible(r)));
+    help_first = SDL_clamp(help_first + step, 0, help_limit(r));
 }
 
 static SDL_Rect help_track(SDL_Rect r)
@@ -1473,11 +1480,17 @@ static SDL_Rect help_track(SDL_Rect r)
                       help_visible(r) * (graphics_font_height(help_font) + 10)};
 }
 
+static SDL_Rect help_thumb(SDL_Rect r)
+{
+    return scrollbar_thumb(help_track(r), (size_t)help_total(r), help_visible(r),
+                           (size_t)(help_limit(r) - help_first));
+}
+
 static void draw_help(SDL_Rect r)
 {
     int visible = help_visible(r), columns = help_columns(r), key_columns = 144 / help_font;
     int row_height = graphics_font_height(help_font) + 10;
-    int position = 0, last = SDL_max(0, help_total(r) - visible);
+    int position = 0;
     SDL_Rect track = help_track(r);
     for (size_t i = 0; i < SDL_arraysize(controls); i++) {
         const char *description = controls[i][1];
@@ -1495,8 +1508,7 @@ static void draw_help(SDL_Rect r)
         }
     }
     bevel(track, TRACK, SHADOW, c2);
-    bevel(scrollbar_thumb(track, (size_t)help_total(r), visible, (size_t)(last - help_first)),
-          STEEL, LIGHT, SHADOW);
+    bevel(help_thumb(r), STEEL, LIGHT, SHADOW);
 }
 
 static void draw_utility(int id, SDL_Rect r)
@@ -1520,6 +1532,7 @@ static void draw_utility(int id, SDL_Rect r)
             int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &row);
             bevel(row, hot ? SELECTED : c1, c2, SHADOW);
             const char *label = i == MENU_SOUND ? (sounds_enabled ? "Sound alerts  On" : "Sound alerts  Off") :
+                                i == MENU_CLOCK ? (panes[CLOCK].visible ? "Clock         On" : "Clock         Off") :
                                 menu_items[i];
             text(row.x + 8, row.y + 6, label, c4, row.w - 16);
         }
@@ -1562,6 +1575,12 @@ static void draw_pane(int id, int layer, Uint32 now)
     int bar_width = r.w - (id < CONVERSATIONS ? 64 : id == CLOCK ? 8 : 26);
     window_frame(r, bar_width, id == CLOCK);
     if (id == CLOCK) {
+        if (clock_theme) {
+            int base = CLOCK_PALETTE + (clock_theme - 1) * GRADIENT_SHADES;
+            for (int y = r.y + 4; y < r.y + 17; y++)
+                for (int x = r.x + 4; x < r.x + 4 + bar_width; x++)
+                    indexed[y * W + x] = (byte)(base + indexed[y * W + x] - c_b_low);
+        }
         time_t instant = time(NULL);
         const struct tm *local = localtime(&instant);
         char clock[9] = "--:--:--";
@@ -1814,7 +1833,8 @@ static void click_desktop(SDL_Point point, int clicks)
         }
     }
     if (local_y < TITLE_HEIGHT) {
-        if (id < CONVERSATIONS && clicks == 2) toggle_maximize(id);
+        if (id == CLOCK && clicks == 2) clock_theme = (clock_theme + 1) % CLOCK_THEMES;
+        else if (id < CONVERSATIONS && clicks == 2) toggle_maximize(id);
         else if (!pane->maximized) begin_gesture(id, MOVE_WINDOW, 0);
     } else if (id < CONVERSATIONS) {
         SDL_Rect send = send_button(r), track = track_rect(id, r);
@@ -1881,11 +1901,12 @@ static void click_desktop(SDL_Point point, int clicks)
     } else if (id == HELP) {
         SDL_Rect track = help_track(r);
         if (SDL_PointInRect(&point, &track)) {
-            int visible = help_visible(r), total = help_total(r);
-            int last = SDL_max(0, total - visible);
-            SDL_Rect thumb = scrollbar_thumb(track, (size_t)total, visible, (size_t)(last - help_first));
-            if (point.y < thumb.y) scroll_help(-visible);
-            else if (point.y >= thumb.y + thumb.h) scroll_help(visible);
+            SDL_Rect thumb = help_thumb(r);
+            if (SDL_PointInRect(&point, &thumb)) {
+                if (help_limit(r)) begin_gesture(id, SCROLL_HELP, point.y - thumb.y);
+            } else {
+                scroll_help(point.y < thumb.y ? -help_visible(r) : help_visible(r));
+            }
         }
     } else if (id == DISPLAY) {
         for (int i = 0; i < (int)SDL_arraysize(resolutions); i++) {
@@ -1898,6 +1919,7 @@ static void click_desktop(SDL_Point point, int clicks)
             if (row == MENU_RESET) reset_layout();
             else if (row == MENU_SOUND) toggle_sound();
             else if (row == MENU_EXIT) request_quit();
+            else if (menu_targets[row] == CLOCK && panes[CLOCK].visible) hide_pane(CLOCK);
             else if (menu_targets[row] == CHANNELS) open_channels();
             else {
                 raise_pane(menu_targets[row], 1);
@@ -1926,6 +1948,13 @@ static void move_pointer(void)
         if (travel > 0) {
             int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
             rooms[id].member_first = member_limit(id, panel) * (size_t)from_top / (size_t)travel;
+        }
+    } else if (gesture.mode == SCROLL_HELP) {
+        SDL_Rect track = help_track(*r), thumb = help_thumb(*r);
+        int travel = track.h - 4 - thumb.h;
+        if (travel > 0) {
+            int from_top = SDL_clamp(pointer.y - gesture.scroll_offset - track.y - 2, 0, travel);
+            help_first = help_limit(*r) * from_top / travel;
         }
     } else if (gesture.mode == SCROLL_CHANNEL_LIST) {
         SDL_Rect track = list_track(*r), thumb = list_thumb(*r);
@@ -2432,6 +2461,26 @@ static void smoke_drag(SDL_Window *window, int x, int y, int dx, int dy)
 static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **texture)
 {
     if (!panes[MENU].visible) return 0;
+    SDL_Rect menu_rect = panes[MENU].rect;
+    SDL_Rect clock_toggle = {menu_rect.x + 8, menu_rect.y + 31 + MENU_CLOCK * 26, menu_rect.w - 16, 22};
+    smoke_click(window, clock_toggle);
+    if (panes[CLOCK].visible) return 0;
+    smoke_click(window, clock_toggle);
+    if (!panes[CLOCK].visible) return 0;
+    panes[CLOCK].animating = 0;
+    SDL_Rect clock_rect = panes[CLOCK].rect;
+    SDL_Event double_click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT, .clicks = 2,
+                                          .x = clock_rect.x + 12, .y = clock_rect.y + 9}};
+    for (int i = 1; i <= CLOCK_THEMES; i++) {
+        handle_event(window, &double_click);
+        if (clock_theme != i % CLOCK_THEMES || gesture.id >= 0 || !present(renderer, *texture)) return 0;
+        int expected = clock_theme ? CLOCK_PALETTE + (clock_theme - 1) * GRADIENT_SHADES : c_b_low;
+        if (indexed[(clock_rect.y + 4) * W + clock_rect.x + 4] != expected) return 0;
+    }
+    handle_event(window, &double_click);
+    smoke_click(window, (SDL_Rect){menu_rect.x + 8, menu_rect.y + 31 + MENU_RESET * 26, menu_rect.w - 16, 22});
+    if (clock_theme || !panes[CLOCK].visible) return 0;
+
     SDL_Rect original = panes[STATUS].rect;
     SDL_Event down = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT,
                                   .x = original.x + 46, .y = original.y + 8}};
@@ -2527,10 +2576,18 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     if (list_font != MAX_ZOOM_WIDTH || !present(renderer, *texture)) return 0;
     smoke_click(window, (SDL_Rect){r.x + 19, r.y + LIST_TOP, 40, list_row_height()});
     if (strcmp(selected_channel(), "#first")) return 0;
-    raise_pane(HELP, 0);
+    raise_pane(MENU, 0);
+    smoke_click(window, (SDL_Rect){menu_rect.x + 8, menu_rect.y + 31 + MENU_HELP * 26, menu_rect.w - 16, 22});
+    if (!panes[HELP].visible || stack[WINDOWS - 1] != HELP) return 0;
     for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &utility_zoom);
-    scroll_help(100);
-    if (help_font != MAX_ZOOM_WIDTH || help_first <= 0 || !present(renderer, *texture)) return 0;
+    SDL_Rect help = panes[HELP].rect, thumb = help_thumb(help), track = help_track(help);
+    int travel = track.h - 4 - thumb.h;
+    if (help_font != MAX_ZOOM_WIDTH || travel <= 0) return 0;
+    smoke_drag(window, thumb.x + 2, thumb.y + 2, 0, travel);
+    if (help_first != help_limit(help) || gesture.id >= 0 || !present(renderer, *texture)) return 0;
+    thumb = help_thumb(help);
+    smoke_drag(window, thumb.x + 2, thumb.y + 2, 0, -travel);
+    if (help_first || gesture.id >= 0) return 0;
 
     IrcEvent join = {.kind = IRC_JOIN, .channel = "#first"};
     channel_event(&join);

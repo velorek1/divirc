@@ -15,6 +15,8 @@ typedef uint16_t word;
 typedef struct { byte an; word dir; } sscar;
 enum { c0, c1, c2, c3, c4, c_b_low = 16, c_r_low = 32 };
 
+enum { CLOCK_THEMES = 7, CLOCK_PALETTE = 128, GRADIENT_SHADES = 8 };
+
 extern byte *text_font;
 extern sscar glyphs[256];
 extern char cbs[65], cbn, cgs[65], cgn, crs[65], crn;

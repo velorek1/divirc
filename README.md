@@ -60,7 +60,7 @@ appear in the server console.
 
 ## Desktop controls
 
-The floating Desktop menu is open at launch. Click **Desktop** in the dock
+The floating Desktop menu is open at launch. **Clock** shows or hides the clock. Double-click the clock to cycle through seven colors. **Reset layout** restores the original blue. Click **Desktop** in the dock
 to hide or reopen it.
 
 - In text fields, use **Left** and **Right** to move the caret, or **Home**

@@ -62,6 +62,28 @@ void graphics_palette(Uint32 palette[256])
         palette[16 + i] = 0xff000000u | ((22 + i * 5) << 16) | ((40 + i * 9) << 8) | (76 + i * 14);
         palette[32 + i] = 0xff000000u | ((70 + i * 17) << 16) | (25 << 8) | 32;
     }
+    static const byte clock_colors[CLOCK_THEMES - 1][2][3] = {
+        {{16, 50, 49}, {49, 124, 112}},    /* Teal */
+        {{24, 49, 32}, {66, 122, 70}},     /* Green */
+        {{61, 43, 19}, {149, 101, 42}},    /* Amber */
+        {{65, 33, 39}, {154, 76, 82}},     /* Rose */
+        {{49, 36, 68}, {119, 87, 155}},    /* Violet */
+        {{39, 47, 57}, {97, 113, 132}}     /* Slate */
+    };
+    for (int theme = 0; theme < CLOCK_THEMES - 1; theme++) {
+        for (int shade = 0; shade < GRADIENT_SHADES; shade++) {
+            Uint32 rgb = 0, dim = 0;
+            for (int channel = 0; channel < 3; channel++) {
+                int dark = clock_colors[theme][0][channel], light = clock_colors[theme][1][channel];
+                Uint32 value = (Uint32)(dark + (light - dark) * shade / (GRADIENT_SHADES - 1));
+                rgb = (rgb << 8) | value;
+                dim = (dim << 8) | (value * 2 / 3);
+            }
+            int index = CLOCK_PALETTE + theme * GRADIENT_SHADES + shade;
+            palette[index] = 0xff000000u | rgb;
+            palette[index + 64] = 0xff000000u | dim;
+        }
+    }
     for (unsigned i = 0; i < 64; i++) {
         Uint32 rgb = palette[i];
         Uint32 red = ((rgb >> 16) & 255) * 2 / 3;
