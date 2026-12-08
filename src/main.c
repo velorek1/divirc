@@ -109,7 +109,8 @@ static Conversation rooms[CONVERSATIONS] = {
 
 static int active = STATUS;
 typedef struct {
-    size_t caret, first;
+    size_t caret, first, anchor;
+    int selecting;
 } InputPosition;
 
 typedef struct {
@@ -126,6 +127,11 @@ static Uint32 last_input_change;
 static char zoom_shortcut;
 static int list_font = FONT_WIDTH, help_font = FONT_WIDTH, help_first;
 static char drafts[CONVERSATIONS][LINE_BYTES];
+enum { COMMAND_HISTORY = 64 };
+static char command_history[COMMAND_HISTORY][LINE_BYTES], console_saved_draft[LINE_BYTES];
+static size_t history_next, history_count, history_back;
+static InputPosition console_saved_position;
+
 static byte indexed[UI_MAX_WIDTH * UI_MAX_HEIGHT];
 static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
 
@@ -994,6 +1000,14 @@ static SDL_Rect port_field(SDL_Rect r)
     return (SDL_Rect){r.x + r.w - 72, r.y + 248, 58, 25};
 }
 
+static void input_selection(const InputPosition *position, size_t length, size_t *start, size_t *end)
+{
+    size_t caret = SDL_min(position->caret, length);
+    size_t anchor = position->selecting ? SDL_min(position->anchor, length) : caret;
+    *start = SDL_min(caret, anchor);
+    *end = SDL_max(caret, anchor);
+}
+
 static void draw_input_value(int x, int y, int width, const char *value, const char *placeholder,
                              InputPosition *position, int focused, byte color, int font_width)
 {
@@ -1009,6 +1023,15 @@ static void draw_input_value(int x, int y, int width, const char *value, const c
         visible = columns;
     }
     position->first = first;
+    size_t start, end;
+    input_selection(position, length, &start, &end);
+    if (focused && start != end && end > first) {
+        size_t left = SDL_min(columns, utf8_count(value + first, SDL_max(start, first) - first));
+        size_t right = SDL_min(columns, utf8_count(value + first, end - first));
+        if (right > left)
+            box(SELECTED, x + (int)left * font_width, y, (int)(right - left) * font_width,
+                graphics_font_height(font_width));
+    }
     graphics_text_scaled(indexed, x, y, length ? value + first : placeholder,
                          length ? color : c3, columns, font_width);
     if (focused && (SDL_GetTicks() - last_input_change) % 1000 < 500)
@@ -1088,6 +1111,42 @@ static void draw_directory(SDL_Rect r)
                         link_state == STOPPING ? "Closing..." : "Cancel";
     draw_button(action, label, hot && SDL_PointInRect(&pointer, &action));
     draw_button(log, "Open console", hot && SDL_PointInRect(&pointer, &log));
+}
+
+static void remember_command(const char *command)
+{
+    history_back = 0;
+    if (!command[strspn(command, " \t")]) return;
+    size_t last = (history_next + COMMAND_HISTORY - 1) % COMMAND_HISTORY;
+    if (history_count && !strcmp(command_history[last], command)) return;
+    SDL_strlcpy(command_history[history_next], command, LINE_BYTES);
+    history_next = (history_next + 1) % COMMAND_HISTORY;
+    if (history_count < COMMAND_HISTORY) history_count++;
+}
+
+static void recall_command(int older)
+{
+    char *draft = drafts[STATUS];
+    if (older) {
+        if (history_back == history_count) return;
+        if (!history_back) {
+            SDL_strlcpy(console_saved_draft, draft, sizeof console_saved_draft);
+            console_saved_position = draft_positions[STATUS];
+        }
+        history_back++;
+    } else {
+        if (!history_back) return;
+        history_back--;
+    }
+    if (!history_back) {
+        SDL_strlcpy(draft, console_saved_draft, LINE_BYTES);
+        draft_positions[STATUS] = console_saved_position;
+    } else {
+        size_t slot = (history_next + COMMAND_HISTORY - history_back) % COMMAND_HISTORY;
+        SDL_strlcpy(draft, command_history[slot], LINE_BYTES);
+        draft_positions[STATUS] = (InputPosition){.caret = strlen(draft)};
+    }
+    last_input_change = SDL_GetTicks();
 }
 
 static void submit_console(char *draft)
@@ -1170,6 +1229,7 @@ static void submit(int id)
     char *draft = drafts[id];
     if (!*draft) return;
     if (id == STATUS) {
+        remember_command(draft);
         submit_console(draft);
         if (!*draft) draft_positions[id] = (InputPosition){0};
         return;
@@ -2079,11 +2139,11 @@ static InputField focused_input(void)
     return (InputField){0};
 }
 
-static int input_accepts(InputField field, const char *added, size_t length, size_t caret)
+static int input_accepts(InputField field, const char *added, size_t length, size_t start, size_t end)
 {
     if (field.value == nickname) {
         char candidate[sizeof nickname];
-        SDL_snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)caret, field.value, added, field.value + caret);
+        SDL_snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)start, field.value, added, field.value + end);
         return irc_valid_nick(candidate);
     }
     if (field.value == custom_host || field.value == custom_port) {
@@ -2095,26 +2155,36 @@ static int input_accepts(InputField field, const char *added, size_t length, siz
     return utf8_valid(added, length, 0);
 }
 
-static void insert_input(InputField field, const char *added)
+static void input_changed(InputField field, size_t caret)
 {
-    if (!field.value) return;
-    size_t length = strlen(field.value), count = strlen(added);
-    size_t caret = SDL_min(field.position->caret, length);
-    if (!count || length + count >= field.capacity || !input_accepts(field, added, count, caret)) return;
-    memmove(field.value + caret + count, field.value + caret, length - caret + 1);
-    memcpy(field.value + caret, added, count);
-    field.position->caret = caret + count;
+    field.position->caret = caret;
+    field.position->selecting = 0;
     last_input_change = SDL_GetTicks();
     if (field.value == channel_filter) filter_list();
 }
 
-static void move_input(InputField field, SDL_Keycode key)
+static void insert_input(InputField field, const char *added)
 {
     if (!field.value) return;
-    size_t length = strlen(field.value), caret = SDL_min(field.position->caret, length);
+    size_t length = strlen(field.value), count = strlen(added), start, end;
+    input_selection(field.position, length, &start, &end);
+    if (!count || count >= field.capacity || length - (end - start) >= field.capacity - count ||
+        !input_accepts(field, added, count, start, end)) return;
+    memmove(field.value + start + count, field.value + end, length - end + 1);
+    memcpy(field.value + start, added, count);
+    input_changed(field, start + count);
+}
+
+static void move_input(InputField field, SDL_Keycode key, int extend)
+{
+    if (!field.value) return;
+    size_t length = strlen(field.value), caret = SDL_min(field.position->caret, length), start, end;
+    input_selection(field.position, length, &start, &end);
+    if (extend && !field.position->selecting) field.position->anchor = caret;
+    field.position->selecting = extend;
     switch (key) {
-    case SDLK_LEFT: caret = utf8_prev(field.value, caret); break;
-    case SDLK_RIGHT: caret = utf8_next(field.value, length, caret); break;
+    case SDLK_LEFT: caret = !extend && start != end ? start : utf8_prev(field.value, caret); break;
+    case SDLK_RIGHT: caret = !extend && start != end ? end : utf8_next(field.value, length, caret); break;
     case SDLK_HOME: caret = 0; break;
     case SDLK_END: caret = length; break;
     default: break;
@@ -2126,14 +2196,51 @@ static void move_input(InputField field, SDL_Keycode key)
 static void delete_input(InputField field, SDL_Keycode key)
 {
     if (!field.value) return;
-    size_t length = strlen(field.value), caret = SDL_min(field.position->caret, length);
-    size_t start = key == SDLK_BACKSPACE ? utf8_prev(field.value, caret) : caret;
-    size_t end = key == SDLK_DELETE ? utf8_next(field.value, length, caret) : caret;
+    size_t length = strlen(field.value), start, end;
+    input_selection(field.position, length, &start, &end);
+    if (start == end) {
+        if (key == SDLK_BACKSPACE) start = utf8_prev(field.value, start);
+        else end = utf8_next(field.value, length, end);
+    }
     if (start == end) return;
     memmove(field.value + start, field.value + end, length - end + 1);
-    field.position->caret = start;
-    last_input_change = SDL_GetTicks();
-    if (field.value == channel_filter) filter_list();
+    input_changed(field, start);
+}
+
+static void clipboard_edit(InputField field, SDL_Keycode key)
+{
+    if (!field.value) return;
+    size_t length = strlen(field.value), start, end;
+    input_selection(field.position, length, &start, &end);
+    if (key == SDLK_a) {
+        field.position->anchor = 0;
+        field.position->caret = length;
+        field.position->selecting = 1;
+        last_input_change = SDL_GetTicks();
+    } else if (key == SDLK_v) {
+        char *text = SDL_GetClipboardText();
+        if (!text) return;
+        /* Pasting into an IRC input must never submit extra lines. */
+        for (char *src = text, *dst = text;; src++, dst++) {
+            char c = *src;
+            if (c == '\r' || c == '\n') {
+                *dst = ' ';
+                if (c == '\r' && src[1] == '\n') src++;
+            } else {
+                *dst = c;
+                if (!c) break;
+            }
+        }
+        insert_input(field, text);
+        SDL_free(text);
+    } else if (start != end) {
+        char *selection = SDL_malloc(end - start + 1);
+        if (!selection) return;
+        memcpy(selection, field.value + start, end - start);
+        selection[end - start] = '\0';
+        if (!SDL_SetClipboardText(selection) && key == SDLK_x) delete_input(field, SDLK_DELETE);
+        SDL_free(selection);
+    }
 }
 
 static int handle_event(SDL_Window *window, const SDL_Event *event)
@@ -2243,6 +2350,8 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
                 int step = event->key.keysym.sym == SDLK_UP ? NETWORKS - 1 : 1;
                 select_network((selected_network + step) % NETWORKS);
                 server_field = selected_network == CUSTOM_NETWORK && !*custom_host ? SERVER_HOST : SERVER_NICK;
+            } else if (active == STATUS && composer_focus && panes[STATUS].visible && !(event->key.keysym.mod & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI))) {
+                recall_command(event->key.keysym.sym == SDLK_UP);
             }
             break;
         case SDLK_PAGEUP:
@@ -2255,15 +2364,11 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
                             (event->key.keysym.sym == SDLK_PAGEUP ? -1 : 1));
             break;
         case SDLK_a:
-            if (event->key.keysym.mod & KMOD_CTRL) {
-                InputField field = focused_input();
-                if (field.value && field.value != drafts[active]) {
-                    field.value[0] = '\0';
-                    *field.position = (InputPosition){0};
-                    last_input_change = SDL_GetTicks();
-                    if (field.value == channel_filter) filter_list();
-                }
-            }
+        case SDLK_c:
+        case SDLK_x:
+        case SDLK_v:
+            if ((event->key.keysym.mod & KMOD_CTRL) && !event->key.repeat)
+                clipboard_edit(focused_input(), event->key.keysym.sym);
             break;
         case SDLK_F9:
             if (!event->key.repeat) {
@@ -2313,7 +2418,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         case SDLK_RIGHT:
         case SDLK_HOME:
         case SDLK_END:
-            move_input(focused_input(), event->key.keysym.sym);
+            move_input(focused_input(), event->key.keysym.sym, (event->key.keysym.mod & KMOD_SHIFT) != 0);
             break;
         case SDLK_BACKSPACE:
         case SDLK_DELETE:
@@ -2605,6 +2710,29 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     strcpy(input.text.text, "ñ");
     handle_event(window, &input);
     if (strcmp(drafts[id], "añz") || draft_positions[id].caret != 3) return 0;
+    if (!strcmp(SDL_GetCurrentVideoDriver(), "dummy")) {
+        SDL_Event edit = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_LEFT, .keysym.mod = KMOD_SHIFT}};
+        handle_event(window, &edit);
+        edit.key.keysym.sym = SDLK_c;
+        edit.key.keysym.mod = KMOD_CTRL;
+        handle_event(window, &edit);
+        char *copied = SDL_GetClipboardText();
+        int correct = copied && !strcmp(copied, "ñ");
+        SDL_free(copied);
+        if (!correct || strcmp(drafts[id], "añz")) return 0;
+        edit.key.keysym.sym = SDLK_x;
+        handle_event(window, &edit);
+        if (strcmp(drafts[id], "az")) return 0;
+        edit.key.keysym.sym = SDLK_v;
+        handle_event(window, &edit);
+        if (strcmp(drafts[id], "añz")) return 0;
+        edit.key.keysym.sym = SDLK_a;
+        handle_event(window, &edit);
+        if (SDL_SetClipboardText("dos\r\nlinéas")) return 0;
+        edit.key.keysym.sym = SDLK_v;
+        handle_event(window, &edit);
+        if (strcmp(drafts[id], "dos linéas")) return 0;
+    }
     SDL_Event zoom = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_EQUALS, .keysym.mod = KMOD_CTRL}};
     for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &zoom);
     if (chat_font_width(id) != MAX_ZOOM_WIDTH || chat_font_width(STATUS) != FONT_WIDTH ||
@@ -2651,6 +2779,27 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     join.kind = IRC_PART;
     channel_event(&join);
     if (room_open(id) || active != STATUS) return 0;
+
+    SDL_Event history_key = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_RETURN}};
+    strcpy(drafts[STATUS], "/help");
+    handle_event(window, &history_key);
+    strcpy(drafts[STATUS], "/nick");
+    handle_event(window, &history_key);
+    strcpy(drafts[STATUS], "/whois draft");
+    draft_positions[STATUS] = (InputPosition){.caret = 4};
+    size_t console_count = rooms[STATUS].count;
+    history_key.key.keysym.sym = SDLK_UP;
+    handle_event(window, &history_key);
+    if (strcmp(drafts[STATUS], "/nick")) return 0;
+    handle_event(window, &history_key);
+    handle_event(window, &history_key);
+    if (strcmp(drafts[STATUS], "/help")) return 0;
+    history_key.key.keysym.sym = SDLK_DOWN;
+    handle_event(window, &history_key);
+    if (strcmp(drafts[STATUS], "/nick")) return 0;
+    handle_event(window, &history_key);
+    if (strcmp(drafts[STATUS], "/whois draft") || draft_positions[STATUS].caret != 4 ||
+        rooms[STATUS].count != console_count) return 0;
 
     raise_pane(MENU, 0);
     SDL_Rect menu = panes[MENU].rect;

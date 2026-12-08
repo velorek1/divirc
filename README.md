@@ -65,9 +65,11 @@ to hide or reopen it.
 
 - In text fields, use **Left** and **Right** to move the caret, or **Home**
   and **End** to jump to either end. Backspace deletes before the caret
-  and Delete removes the character after it.
+  and Delete removes the character after it. Hold Shift while moving to
+  select text, or press Ctrl+A to select the entire field. Ctrl+C copies,
+  Ctrl+X cuts, and Ctrl+V pastes from the system clipboard.
 - **Ctrl+Plus** and **Ctrl+Minus** zoom text in the active conversation, server console, Channel List, or Help window. Conversation zoom also scales its nick list and input.
-- **F3** opens the server console. Commands include `/list [#channel]`,
+- **F3** opens the server console. Use Up and Down to recall submitted commands from the current run. Down past the newest command restores your draft. Commands include `/list [#channel]`,
   `/join #channel`, `/nick [nickname]`, `/whois nickname`, and `/help`.
 - **F8** opens Display. Choose from 800×600, 960×600, 1024×768, 1280×720,
   1280×800, 1600×900, or 1920×1080.
