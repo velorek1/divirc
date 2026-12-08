@@ -1,3 +1,4 @@
+#include "alert.h"
 #include "display.h"
 #include "graphics.h"
 #include "irc.h"
@@ -130,7 +131,7 @@ static Uint32 frame[UI_MAX_WIDTH * UI_MAX_HEIGHT], palette[256];
 
 static const SDL_Rect defaults[WINDOWS] = {
     [STATUS] = {239, 55, 609, 409}, [CHANNELS] = {142, 64, 614, 457},
-    [CLOCK] = {0, 6, 111, 21}, [MENU] = {18, 39, 200, 195},
+    [CLOCK] = {0, 6, 111, 21}, [MENU] = {18, 39, 200, 247},
     [HELP] = {263, 115, 425, 292}, [SERVERS] = {172, 67, 454, 405},
     [DISPLAY] = {215, 72, 254, 228}
 };
@@ -138,7 +139,10 @@ static const char *titles[WINDOWS] = {
     [STATUS] = "Status", [CHANNELS] = "Channel List", [CLOCK] = "Clock", [MENU] = "Desktop",
     [HELP] = "Desktop controls", [SERVERS] = "Server Directory", [DISPLAY] = "Display"
 };
-static const char *menu_items[] = {"Servers   F2", "Channels  F4", "Display   F8", "Clock", "Desktop controls", "Reset layout"};
+enum { MENU_RESET = 5, MENU_SOUND, MENU_EXIT };
+static const char *menu_items[] = {"Servers   F2", "Channels  F4", "Display   F8", "Clock", "Desktop controls",
+                                  "Reset layout", NULL, "Exit DivIRC"};
+static int sounds_enabled = 1;
 static const int menu_targets[] = {SERVERS, CHANNELS, DISPLAY, CLOCK, HELP};
 static Pane panes[WINDOWS];
 /* Back to front. Stable IDs keep a room's history and draft with its window. */
@@ -455,17 +459,50 @@ static uint16_t parse_port(const char *text)
     return (uint16_t)value;
 }
 
-static char *custom_settings_path(void)
+static char *settings_path(const char *name)
 {
     char *directory = SDL_GetPrefPath("DivIRC", "DivIRC");
-    char *file = directory ? g_build_filename(directory, "custom-server.ini", NULL) : NULL;
+    char *file = directory ? g_build_filename(directory, name, NULL) : NULL;
     SDL_free(directory);
     return file;
 }
 
+static void load_sound_settings(void)
+{
+    char *file = settings_path("sound.ini");
+    if (!file) return;
+    GKeyFile *settings = g_key_file_new();
+    if (g_key_file_load_from_file(settings, file, G_KEY_FILE_NONE, NULL)) {
+        GError *error = NULL;
+        int enabled = g_key_file_get_boolean(settings, "Notifications", "Sound", &error);
+        if (!error) sounds_enabled = enabled;
+        g_clear_error(&error);
+    }
+    g_key_file_unref(settings);
+    g_free(file);
+}
+
+static void toggle_sound(void)
+{
+    sounds_enabled = !sounds_enabled;
+    if (sounds_enabled) {
+        if (!pointer_window || alert_open()) alert_play();
+        else status_line("* Sound enabled, but the audio device could not be opened.");
+    } else alert_silence();
+
+    if (!pointer_window) return;
+    char *file = settings_path("sound.ini");
+    GKeyFile *settings = g_key_file_new();
+    g_key_file_set_boolean(settings, "Notifications", "Sound", sounds_enabled);
+    if (!file || !g_key_file_save_to_file(settings, file, NULL))
+        status_line("* Could not save the sound setting.");
+    g_key_file_unref(settings);
+    g_free(file);
+}
+
 static void load_custom_server(void)
 {
-    char *file = custom_settings_path();
+    char *file = settings_path("custom-server.ini");
     if (!file) return;
     GKeyFile *settings = g_key_file_new();
     if (g_key_file_load_from_file(settings, file, G_KEY_FILE_NONE, NULL)) {
@@ -485,7 +522,7 @@ static void load_custom_server(void)
 
 static int save_custom_server(const char *host, uint16_t port)
 {
-    char *file = custom_settings_path();
+    char *file = settings_path("custom-server.ini");
     if (!file) return 0;
     GKeyFile *settings = g_key_file_new();
     g_key_file_set_string(settings, "Server", "Host", host);
@@ -649,6 +686,17 @@ static int private_room(const char *nick, int focus)
     return id;
 }
 
+static void notify_message(int id, const char *sender)
+{
+    if (irc_name_equal(sender, confirmed_nick)) return;
+    int focused = id >= FIRST_CHANNEL && panes[id].visible && id == active && composer_focus &&
+                  !quit_dialog && !*member_menu_nick &&
+                  (!pointer_window || (SDL_GetWindowFlags(pointer_window) & SDL_WINDOW_INPUT_FOCUS));
+    if (focused) return;
+    if (id >= FIRST_CHANNEL) rooms[id].unread = 1;
+    if (sounds_enabled) alert_play();
+}
+
 static void private_event(const IrcEvent *event)
 {
     if (event->kind == IRC_PRIVATE_ERROR) {
@@ -663,10 +711,11 @@ static void private_event(const IrcEvent *event)
     if (id < FIRST_CHANNEL) {
         status_line("* Incoming private message. No conversation window is available.");
         status_line(line);
+        notify_message(-1, event->actor);
         return;
     }
     append_line(id, line);
-    if (stack[WINDOWS - 1] != id || !panes[id].visible) rooms[id].unread = 1;
+    notify_message(id, event->actor);
 }
 
 static int send_chat(int id, const char *message)
@@ -830,6 +879,7 @@ static void channel_event(const IrcEvent *event)
         char line[LINE_BYTES + 68];
         SDL_snprintf(line, sizeof line, "<%s> %s", event->actor, event->text);
         append_line(id, line);
+        notify_message(id, event->actor);
     }
 }
 
@@ -1469,7 +1519,9 @@ static void draw_utility(int id, SDL_Rect r)
             SDL_Rect row = {r.x + 8, r.y + 31 + 26 * i, r.w - 16, 22};
             int hot = pane_at(pointer) == id && SDL_PointInRect(&pointer, &row);
             bevel(row, hot ? SELECTED : c1, c2, SHADOW);
-            text(row.x + 8, row.y + 6, menu_items[i], c4, row.w - 16);
+            const char *label = i == MENU_SOUND ? (sounds_enabled ? "Sound alerts  On" : "Sound alerts  Off") :
+                                menu_items[i];
+            text(row.x + 8, row.y + 6, label, c4, row.w - 16);
         }
     } else if (id == HELP) {
         draw_help(r);
@@ -1714,6 +1766,17 @@ static void end_gesture(void)
     SDL_CaptureMouse(SDL_FALSE);
 }
 
+static void request_quit(void)
+{
+    end_gesture();
+    pressed_id = -1;
+    quit_window = (SDL_Rect){(W - 365) / 2, (DOCK_Y - 125) / 2, 365, 125};
+    quit_opened = SDL_GetTicks();
+    quit_dialog = 1;
+    quit_focus = QUIT_NO;
+    quit_pressed = -1;
+}
+
 static void click_desktop(SDL_Point point, int clicks)
 {
     int ids[CONVERSATIONS + 2], count = dock_ids(ids);
@@ -1832,7 +1895,9 @@ static void click_desktop(SDL_Point point, int clicks)
     } else if (id == MENU && point.x >= r.x + 8 && point.x < r.x + r.w - 8 && local_y >= 31) {
         int row = (local_y - 31) / 26;
         if (row < (int)SDL_arraysize(menu_items) && (local_y - 31) % 26 < 22) {
-            if (row == (int)SDL_arraysize(menu_targets)) reset_layout();
+            if (row == MENU_RESET) reset_layout();
+            else if (row == MENU_SOUND) toggle_sound();
+            else if (row == MENU_EXIT) request_quit();
             else if (menu_targets[row] == CHANNELS) open_channels();
             else {
                 raise_pane(menu_targets[row], 1);
@@ -2123,15 +2188,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
                 member_menu_nick[0] = '\0';
                 break;
             }
-            if (!event->key.repeat) {
-                end_gesture();
-                pressed_id = -1;
-                quit_window = (SDL_Rect){(W - 365) / 2, (DOCK_Y - 125) / 2, 365, 125};
-                quit_opened = SDL_GetTicks();
-                quit_dialog = 1;
-                quit_focus = QUIT_NO;
-                quit_pressed = -1;
-            }
+            if (!event->key.repeat) request_quit();
             break;
         case SDLK_F1:
             if (!event->key.repeat) raise_pane(HELP, 1);
@@ -2502,6 +2559,20 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     zoom.key.keysym.sym = SDLK_KP_MINUS;
     for (int step = 0; step < MAX_ZOOM_WIDTH; step++) handle_event(window, &zoom);
     if (chat_font_width(id) != MIN_ZOOM_WIDTH || !present(renderer, *texture)) return 0;
+    IrcEvent message = {.kind = IRC_CHANNEL_MESSAGE, .channel = "#first",
+                        .actor = "TestNick", .text = "Hello"};
+    channel_event(&message);
+    if (rooms[id].unread) return 0;
+    open_console();
+    channel_event(&message);
+    if (!rooms[id].unread) return 0;
+    IrcEvent pm = {.kind = IRC_PRIVATE_MESSAGE, .actor = "Visitor", .text = "Hello"};
+    private_event(&pm);
+    int pm_id = find_room("Visitor");
+    if (pm_id < FIRST_CHANNEL || !rooms[pm_id].unread || active != STATUS) return 0;
+    forget_room(pm_id);
+    raise_pane(id, 0);
+    if (rooms[id].unread) return 0;
     add_member(&rooms[id], "TestNick", '@');
     SDL_Rect panel = member_panel(panes[id].rect);
     smoke_click(window, (SDL_Rect){panel.x + 22, panel.y + 21, 40, ROW_HEIGHT});
@@ -2523,6 +2594,20 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     join.kind = IRC_PART;
     channel_event(&join);
     if (room_open(id) || active != STATUS) return 0;
+
+    raise_pane(MENU, 0);
+    SDL_Rect menu = panes[MENU].rect;
+    SDL_Rect sound = {menu.x + 8, menu.y + 31 + MENU_SOUND * 26, menu.w - 16, 22};
+    if (!sounds_enabled) return 0;
+    smoke_click(window, sound);
+    if (sounds_enabled) return 0;
+    smoke_click(window, sound);
+    if (!sounds_enabled) return 0;
+    smoke_click(window, (SDL_Rect){menu.x + 8, menu.y + 31 + MENU_EXIT * 26, menu.w - 16, 22});
+    if (!quit_dialog || quit_focus != QUIT_NO) return 0;
+    event.key.keysym.sym = SDLK_ESCAPE;
+    handle_event(window, &event);
+    if (quit_dialog) return 0;
 
     event.key.keysym.sym = SDLK_ESCAPE;
     if (!handle_event(window, &event) || !quit_dialog || quit_focus != QUIT_NO ||
@@ -2590,6 +2675,8 @@ int main(int argc, char **argv)
     } else {
         load_custom_server();
         pointer_window = window;
+        load_sound_settings();
+        if (sounds_enabled && !alert_open()) SDL_Log("Sound alerts unavailable: %s", SDL_GetError());
         previous_cursor = system_cursor = SDL_ShowCursor(SDL_QUERY);
         SDL_RendererInfo renderer_info = {0};
         SDL_GetRendererInfo(renderer, &renderer_info);
@@ -2634,6 +2721,7 @@ done:
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
+    alert_close();
     SDL_Quit();
     return result;
 }

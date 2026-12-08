@@ -78,3 +78,9 @@ to hide or reopen it.
   **Alt+Enter** toggles fullscreen, and **Escape** opens the quit dialog.
   Press Tab or Shift+Tab to switch between Yes and No, and Enter to confirm.
   Drag its title bar to move it. Escape closes the dialog.
+
+
+A short chime plays for incoming messages in an unfocused channel or
+private chat, including when DivIRC is in the background. **Sound alerts**
+in the Desktop menu is on by default and remembers your choice. The
+menu’s **Exit DivIRC** item opens the quit confirmation.
