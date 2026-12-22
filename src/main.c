@@ -21,7 +21,7 @@ enum { WELL = 5, DESKTOP, STIPPLE, BLUE, GREEN, AMBER, SHADOW, STEEL,
        LIGHT, WHITE, SELECTED, TRACK = 40, EVEN, PINK };
 enum { STATUS, FIRST_CHANNEL, CHANNELS = CONVERSATIONS, CLOCK, MENU, HELP, SERVERS, DISPLAY, WINDOWS };
 enum { LIST_LIMIT = 20000, LIST_ROW_HEIGHT = 19, LIST_TOP = 100 };
-enum { MOVE_WINDOW, RESIZE_WINDOW, SCROLL_WINDOW, SCROLL_CHANNEL_LIST, SCROLL_MEMBERS, SCROLL_HELP };
+enum { MOVE_WINDOW, RESIZE_WINDOW, SCROLL_WINDOW, SCROLL_CHANNEL_LIST, SCROLL_MEMBERS, SCROLL_HELP, SELECT_TRANSCRIPT, SELECT_INPUT };
 enum { MINIMIZE, MAXIMIZE, CLOSE };
 typedef enum { OFFLINE, CONNECTING, REGISTERING, ONLINE, STOPPING, FAILED } LinkState;
 
@@ -81,7 +81,9 @@ typedef struct {
 typedef struct {
     const char *text;
     int first;
+    size_t line, offset;
 } TranscriptRow;
+typedef struct { size_t line, byte; } ChatPosition;
 
 typedef struct {
     char name[IRC_MEMBER_BYTES];
@@ -156,6 +158,9 @@ static Pane panes[WINDOWS];
 static int stack[WINDOWS];
 static Gesture gesture = {.id = -1};
 static SDL_Point pointer = {-1, -1};
+static int selected_chat = -1, copy_menu, input_menu;
+static const SDL_Keycode input_actions[] = {SDLK_x, SDLK_c, SDLK_v, SDLK_a};
+static ChatPosition chat_anchor, chat_caret;
 static SDL_Rect member_menu;
 static char member_menu_nick[IRC_MEMBER_BYTES];
 enum { MEMBER_WHOIS, MEMBER_PRIVATE, MEMBER_ACTIONS };
@@ -257,6 +262,7 @@ static int pane_at(SDL_Point point)
 
 static void raise_pane(int id, int animate)
 {
+    input_menu = 0;
     int i = 0;
     while (stack[i] != id) i++;
     memmove(stack + i, stack + i + 1, (size_t)(WINDOWS - i - 1) * sizeof stack[0]);
@@ -277,6 +283,7 @@ static void raise_pane(int id, int animate)
 
 static void hide_pane(int id)
 {
+    input_menu = 0;
     panes[id].visible = panes[id].animating = 0;
     if (id == SERVERS) server_field = SERVER_NO_FIELD;
     if (id == CHANNELS) editing_channel = 0;
@@ -369,13 +376,88 @@ static size_t transcript(const Conversation *room, int columns, TranscriptRow ro
         const char *line = room->lines[slot];
         size_t length = strlen(line), offset = 0;
         do {
-            if (rows) rows[count] = (TranscriptRow){line + offset, offset == 0};
+            if (rows) rows[count] = (TranscriptRow){line + offset, offset == 0, i, offset};
             count++;
             for (int column = 0; column < columns && offset < length; column++)
                 offset = utf8_next(line, length, offset);
         } while (offset < length);
     }
     return count;
+}
+
+static int chat_before(ChatPosition a, ChatPosition b)
+{
+    return a.line < b.line || (a.line == b.line && a.byte < b.byte);
+}
+
+static int chat_selected(void)
+{
+    return selected_chat >= 0 && (chat_before(chat_anchor, chat_caret) || chat_before(chat_caret, chat_anchor));
+}
+
+static const char *chat_line(const Conversation *room, size_t line)
+{
+    return room->lines[(room->next + room->capacity - room->count + line) % room->capacity];
+}
+
+static void copy_transcript(void)
+{
+    if (!chat_selected()) return;
+    Conversation *room = &rooms[selected_chat];
+    ChatPosition start = chat_anchor, end = chat_caret;
+    if (chat_before(end, start)) { start = chat_caret; end = chat_anchor; }
+    if (end.line >= room->count) return;
+    GString *copy = g_string_new(NULL);
+    for (size_t line = start.line; line <= end.line; line++) {
+        const char *value = chat_line(room, line);
+        size_t from = line == start.line ? start.byte : 0;
+        size_t to = line == end.line ? end.byte : strlen(value);
+        g_string_append_len(copy, value + from, (gssize)(to - from));
+        if (line != end.line) g_string_append_c(copy, '\n');
+    }
+    SDL_SetClipboardText(copy->str);
+    g_string_free(copy, TRUE);
+}
+
+static int transcript_hit(int id, SDL_Point point)
+{
+    if (id < 0 || id >= CONVERSATIONS) return 0;
+    SDL_Rect r = panes[id].rect, track = track_rect(id, r);
+    return point.x >= r.x + 8 && point.x < track.x && point.y >= track.y && point.y < track.y + track.h;
+}
+
+static int transcript_position(int id, SDL_Point point, ChatPosition *position)
+{
+    SDL_Rect r = panes[id].rect, track = track_rect(id, r);
+    Conversation *room = &rooms[id];
+    int columns = chat_columns(id, r);
+    static TranscriptRow rows[CONSOLE_HISTORY * WRAPPED_ROWS];
+    size_t count = transcript(room, columns, rows);
+    size_t shown = (size_t)chat_rows(id, r);
+    size_t end = count - SDL_min(room->scroll, count > shown ? count - shown : 0);
+    size_t first = end > shown ? end - shown : 0;
+    if (first == end) return 0;
+    int row = SDL_clamp((point.y - track.y - 4) / chat_row_height(id), 0, (int)(end - first) - 1);
+    TranscriptRow *entry = &rows[first + (size_t)row];
+    int column = SDL_clamp((point.x - r.x - 15 + chat_font_width(id) / 2) / chat_font_width(id), 0, columns);
+    *position = (ChatPosition){entry->line, entry->offset + utf8_offset(entry->text, strlen(entry->text), (size_t)column)};
+    return 1;
+}
+
+static void highlight_transcript(int id, TranscriptRow row, int x, int y, int columns)
+{
+    if (selected_chat != id || !chat_selected()) return;
+    ChatPosition start = chat_anchor, end = chat_caret;
+    if (chat_before(end, start)) { start = chat_caret; end = chat_anchor; }
+    if (row.line < start.line || row.line > end.line) return;
+    size_t length = utf8_offset(row.text, strlen(row.text), (size_t)columns);
+    size_t from = row.line == start.line ? SDL_max(row.offset, start.byte) : row.offset;
+    size_t to = row.line == end.line ? SDL_min(row.offset + length, end.byte) : row.offset + length;
+    if (to <= from) return;
+    int font = chat_font_width(id);
+    int left = (int)utf8_count(row.text, from - row.offset);
+    int width = (int)utf8_count(row.text + from - row.offset, to - from);
+    box(SELECTED, x + left * font, y, width * font, chat_row_height(id));
 }
 
 static size_t scroll_limit(int id, size_t count, SDL_Rect r)
@@ -413,6 +495,10 @@ static byte link_color(void)
 static void append_line(int id, const char *line)
 {
     Conversation *room = &rooms[id];
+    if (selected_chat == id && room->count == room->capacity) {
+        if (!chat_anchor.line || !chat_caret.line) selected_chat = -1;
+        else { chat_anchor.line--; chat_caret.line--; }
+    }
     size_t size = SDL_min(strlen(line), (size_t)LINE_BYTES - 1);
     while (((unsigned char)line[size] & 0xc0) == 0x80) size--;
     memcpy(room->lines[room->next], line, size);
@@ -669,6 +755,7 @@ static void roster_event(const IrcEvent *event)
 
 static void forget_room(int id)
 {
+    if (selected_chat == id) { selected_chat = -1; copy_menu = 0; }
     hide_pane(id);
     SDL_free(rooms[id].members);
     rooms[id] = (Conversation){0};
@@ -1356,6 +1443,7 @@ static void draw_chat(int id, SDL_Rect r)
         if (i % 2 == 0) box(EVEN, r.x + 9, line_y - 1, track.x - r.x - 10, row_height);
         const char *line = rows[i].text;
         int line_x = r.x + 15;
+        highlight_transcript(id, rows[i], line_x, line_y - 1, columns);
         if (rows[i].first && *line == '<') {
             const char *nick_end = strchr(line, '>');
             size_t nick_columns = nick_end ? utf8_count(line, (size_t)(nick_end - line + 1)) : 0;
@@ -1686,14 +1774,113 @@ static SDL_Rect member_action_rect(int action)
                       member_menu.w - 10, 22};
 }
 
+static InputField focused_input(void);
+static void clipboard_edit(InputField field, SDL_Keycode key);
+
+static int input_action_enabled(InputField field, int action)
+{
+    if (!field.value) return 0;
+    size_t start, end, length = strlen(field.value);
+    input_selection(field.position, length, &start, &end);
+    if (action < 2) return start != end;
+    return action == 2 || length != 0;
+}
+
+static InputField mouse_input;
+static int mouse_input_x, mouse_input_width, mouse_input_font, mouse_input_dragged;
+
+static size_t input_at_x(InputField field, int x, int extend)
+{
+    size_t length = strlen(field.value), first = SDL_min(field.position->first, length);
+    int column = SDL_max(0, (x - mouse_input_x + mouse_input_font / 2) / mouse_input_font);
+    int visible = mouse_input_width / mouse_input_font;
+    if (extend && x < mouse_input_x && first)
+        return utf8_prev(field.value, first);
+    if (extend && column > visible) column = visible + 1;
+    else column = SDL_min(column, visible);
+    return first + utf8_offset(field.value + first, length - first, (size_t)column);
+}
+
+static int focus_input_at(int id, SDL_Point point, int preserve_selection)
+{
+    if (id < 0) return 0;
+    SDL_Rect r = panes[id].rect;
+    int field = SERVER_NO_FIELD, x = 0, width = 0, font = FONT_WIDTH;
+    if (id < CONVERSATIONS) {
+        SDL_Rect input = composer(r), send = send_button(r);
+        if (!SDL_PointInRect(&point, &input) || point.x >= send.x) return 0;
+        x = input.x + 24;
+        width = send.x - x - 8;
+        font = chat_font_width(id);
+    } else if (id == CHANNELS) {
+        SDL_Rect input = filter_field(r);
+        if (!SDL_PointInRect(&point, &input)) return 0;
+        x = input.x + 9;
+        width = input.w - 24;
+        font = list_font;
+    } else if (id == SERVERS && !session) {
+        SDL_Rect nick = nick_field(r), host = host_field(r), port = port_field(r);
+        if (SDL_PointInRect(&point, &nick)) { field = SERVER_NICK; x = nick.x + 8; width = nick.w - 16; }
+        else if (selected_network == CUSTOM_NETWORK && SDL_PointInRect(&point, &host)) {
+            field = SERVER_HOST; x = host.x + 8; width = host.w - 16;
+        } else if (selected_network == CUSTOM_NETWORK && SDL_PointInRect(&point, &port)) {
+            field = SERVER_PORT; x = port.x + 8; width = port.w - 16;
+        } else return 0;
+    } else return 0;
+    raise_pane(id, 0);
+    if (id == CHANNELS) editing_channel = 1;
+    if (id == SERVERS) server_field = field;
+    selected_chat = -1;
+    InputField target = focused_input();
+    if (!target.value) return 0;
+    size_t length = strlen(target.value), start, end;
+    input_selection(target.position, length, &start, &end);
+    mouse_input = target;
+    mouse_input_x = x;
+    mouse_input_width = width;
+    mouse_input_font = font;
+    if (!preserve_selection || start == end) {
+        size_t old = target.position->caret;
+        target.position->caret = input_at_x(target, point.x, 0);
+        if (!preserve_selection && (SDL_GetModState() & KMOD_SHIFT)) {
+            if (!target.position->selecting) target.position->anchor = old;
+            target.position->selecting = 1;
+        } else {
+            target.position->anchor = target.position->caret;
+            target.position->selecting = 0;
+        }
+    }
+    last_input_change = SDL_GetTicks();
+    return 1;
+}
+
 static void draw_member_menu(void)
 {
-    if (!*member_menu_nick) return;
+    if (!*member_menu_nick && !copy_menu && !input_menu) return;
     SDL_Rect r = member_menu;
     box(SHADOW, r.x + 4, r.y + 4, r.w, r.h);
     bevel(r, c1, LIGHT, SHADOW);
     wgra(indexed, W, H, c_b_low, r.x + 3, r.y + 3, r.w - 6, 16);
-    text(r.x + 9, r.y + 6, member_menu_nick, WHITE, r.w - 18);
+    text(r.x + 9, r.y + 6, input_menu ? "Edit text" : copy_menu ? "Transcript" : member_menu_nick, WHITE, r.w - 18);
+    if (input_menu) {
+        static const char *labels[] = {"Cut     Ctrl+X", "Copy    Ctrl+C", "Paste   Ctrl+V", "Select all"};
+        InputField field = focused_input();
+        for (int action = 0; action < (int)SDL_arraysize(input_actions); action++) {
+            SDL_Rect row = member_action_rect(action);
+            if (input_action_enabled(field, action))
+                draw_button(row, labels[action], SDL_PointInRect(&pointer, &row));
+            else {
+                bevel(row, c1, c2, SHADOW);
+                text(row.x + 8, row.y + 6, labels[action], c3, row.w - 16);
+            }
+        }
+        return;
+    }
+    if (copy_menu) {
+        SDL_Rect row = member_action_rect(0);
+        draw_button(row, "Copy   Ctrl+C", SDL_PointInRect(&pointer, &row));
+        return;
+    }
     for (int action = 0; action < MEMBER_ACTIONS; action++) {
         SDL_Rect row = member_action_rect(action);
         draw_button(row, action == MEMBER_WHOIS ? "WHOIS" : "Private chat",
@@ -1704,8 +1891,29 @@ static void draw_member_menu(void)
 static void open_member_menu(SDL_Point point)
 {
     member_menu_nick[0] = '\0';
+    copy_menu = input_menu = 0;
     if (gesture.id >= 0) return;
     int id = pane_at(point);
+    if (focus_input_at(id, point, 1)) {
+        input_menu = 1;
+        member_menu = (SDL_Rect){SDL_clamp(point.x, 0, W - 164),
+                                 SDL_clamp(point.y, 0, DOCK_Y - 128), 160, 124};
+        return;
+    }
+    if (transcript_hit(id, point)) {
+        ChatPosition position;
+        if (!transcript_position(id, point, &position)) return;
+        raise_pane(id, 0);
+        if (selected_chat != id || !chat_selected()) {
+            selected_chat = id;
+            chat_anchor = (ChatPosition){position.line, 0};
+            chat_caret = (ChatPosition){position.line, strlen(chat_line(&rooms[id], position.line))};
+        }
+        copy_menu = 1;
+        member_menu = (SDL_Rect){SDL_clamp(point.x, 0, W - 164),
+                                 SDL_clamp(point.y, 0, DOCK_Y - 56), 160, 52};
+        return;
+    }
     const Member *member = member_at(id, point);
     if (!member) return;
     SDL_strlcpy(rooms[id].selected_member, member->name, sizeof rooms[id].selected_member);
@@ -1717,6 +1925,24 @@ static void open_member_menu(SDL_Point point)
 
 static int click_member_menu(SDL_Point point)
 {
+    if (input_menu) {
+        input_menu = 0;
+        InputField field = focused_input();
+        for (int action = 0; action < (int)SDL_arraysize(input_actions); action++) {
+            SDL_Rect row = member_action_rect(action);
+            if (SDL_PointInRect(&point, &row) && input_action_enabled(field, action)) {
+                clipboard_edit(field, input_actions[action]);
+                break;
+            }
+        }
+        return 1;
+    }
+    if (copy_menu) {
+        copy_menu = 0;
+        SDL_Rect row = member_action_rect(0);
+        if (SDL_PointInRect(&point, &row)) copy_transcript();
+        return 1;
+    }
     if (!*member_menu_nick) return 0;
     char nick[IRC_MEMBER_BYTES];
     SDL_strlcpy(nick, member_menu_nick, sizeof nick);
@@ -1858,6 +2084,7 @@ static void request_quit(void)
 
 static void click_desktop(SDL_Point point, int clicks)
 {
+    selected_chat = -1;
     int ids[CONVERSATIONS + 2], count = dock_ids(ids);
     for (int slot = 0; slot < count; slot++) {
         SDL_Rect b = dock_button(slot);
@@ -1876,6 +2103,15 @@ static void click_desktop(SDL_Point point, int clicks)
             server_field = session ? SERVER_NO_FIELD : SERVER_NICK;
         } else if (SDL_PointInRect(&point, &channels_button)) open_channels();
         else if (SDL_PointInRect(&point, &display_button)) raise_pane(DISPLAY, 1);
+        return;
+    }
+    if (focus_input_at(id, point, 0)) {
+        if (clicks == 2) {
+            clipboard_edit(focused_input(), SDLK_a);
+        } else {
+            mouse_input_dragged = 0;
+            begin_gesture(id, SELECT_INPUT, 0);
+        }
         return;
     }
     raise_pane(id, 0);
@@ -1913,6 +2149,12 @@ static void click_desktop(SDL_Point point, int clicks)
             SDL_strlcpy(rooms[id].selected_member, member->name, sizeof rooms[id].selected_member);
             if (clicks == 2 && !irc_name_equal(member->name, confirmed_nick) && private_room(member->name, 1) < 0)
                 append_line(id, "* Could not open a private chat. Free a conversation window.");
+        } else if (transcript_hit(id, point)) {
+            if (transcript_position(id, point, &chat_anchor)) {
+                selected_chat = id;
+                chat_caret = chat_anchor;
+                begin_gesture(id, SELECT_TRANSCRIPT, 0);
+            }
         } else if (SDL_PointInRect(&point, &track)) {
             size_t count = transcript(&rooms[id], chat_columns(id, r), NULL);
             SDL_Rect thumb = scrollbar_thumb(track, count, chat_rows(id, r),
@@ -1996,7 +2238,23 @@ static void move_pointer(void)
     SDL_Rect start = gesture.rect;
     SDL_Rect *r = &panes[id].rect;
     int dx = pointer.x - gesture.mouse.x, dy = pointer.y - gesture.mouse.y;
-    if (gesture.mode == MOVE_WINDOW) {
+    if (gesture.mode == SELECT_INPUT) {
+        if (pointer.x != gesture.mouse.x) mouse_input_dragged = 1;
+        if (!mouse_input_dragged) return;
+        InputField field = focused_input();
+        if (field.value && field.value == mouse_input.value && field.position == mouse_input.position) {
+            field.position->caret = input_at_x(field, pointer.x, 1);
+            field.position->selecting = 1;
+            last_input_change = SDL_GetTicks();
+        }
+    } else if (gesture.mode == SELECT_TRANSCRIPT) {
+        if (selected_chat == id) {
+            SDL_Rect track = track_rect(id, *r);
+            if (pointer.y < track.y) scroll_to(id, (Sint64)rooms[id].scroll + 1);
+            else if (pointer.y >= track.y + track.h) scroll_to(id, (Sint64)rooms[id].scroll - 1);
+            transcript_position(id, pointer, &chat_caret);
+        }
+    } else if (gesture.mode == MOVE_WINDOW) {
         r->x = SDL_clamp(start.x + dx, 0, W - r->w);
         r->y = SDL_clamp(start.y + dy, 0, DOCK_Y - r->h);
     } else if (gesture.mode == RESIZE_WINDOW) {
@@ -2254,6 +2512,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
             end_gesture();
             pressed_id = -1;
             member_menu_nick[0] = '\0';
+            copy_menu = input_menu = 0;
             pointer = (SDL_Point){-1, -1};
         }
         if (event->window.event == SDL_WINDOWEVENT_LEAVE && gesture.id < 0)
@@ -2291,7 +2550,7 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         }
         break;
     case SDL_MOUSEWHEEL: {
-        if (*member_menu_nick) break;
+        if (*member_menu_nick || copy_menu || input_menu) break;
         int id = pane_at(pointer);
         Sint64 step = event->wheel.y;
         if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) step = -step;
@@ -2305,11 +2564,13 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         break;
     }
     case SDL_TEXTINPUT:
-        if (!*member_menu_nick &&
+        if (!*member_menu_nick && !copy_menu && !input_menu &&
             !(zoom_shortcut && !event->text.text[1] &&
               (event->text.text[0] == zoom_shortcut ||
-               (zoom_shortcut == '+' && event->text.text[0] == '='))))
+               (zoom_shortcut == '+' && event->text.text[0] == '=')))) {
+            selected_chat = -1;
             insert_input(focused_input(), event->text.text);
+        }
         zoom_shortcut = 0;
         break;
     case SDL_KEYUP:
@@ -2317,10 +2578,26 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         break;
     case SDL_KEYDOWN:
         zoom_shortcut = 0;
-        if (*member_menu_nick && event->key.keysym.sym != SDLK_ESCAPE) break;
+        if (copy_menu && event->key.keysym.sym == SDLK_c && (event->key.keysym.mod & KMOD_CTRL)) {
+            copy_transcript();
+            copy_menu = 0;
+            break;
+        }
+        if (input_menu && (event->key.keysym.mod & KMOD_CTRL)) {
+            for (size_t i = 0; i < SDL_arraysize(input_actions); i++) {
+                if (event->key.keysym.sym == input_actions[i]) {
+                    input_menu = 0;
+                    clipboard_edit(focused_input(), input_actions[i]);
+                    break;
+                }
+            }
+            break;
+        }
+        if ((*member_menu_nick || copy_menu || input_menu) && event->key.keysym.sym != SDLK_ESCAPE) break;
         switch (event->key.keysym.sym) {
         case SDLK_ESCAPE:
-            if (*member_menu_nick) {
+            if (*member_menu_nick || copy_menu || input_menu) {
+                copy_menu = input_menu = 0;
                 member_menu_nick[0] = '\0';
                 break;
             }
@@ -2367,8 +2644,14 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         case SDLK_c:
         case SDLK_x:
         case SDLK_v:
-            if ((event->key.keysym.mod & KMOD_CTRL) && !event->key.repeat)
-                clipboard_edit(focused_input(), event->key.keysym.sym);
+            if ((event->key.keysym.mod & KMOD_CTRL) && !event->key.repeat) {
+                if (event->key.keysym.sym == SDLK_c && composer_focus && active == selected_chat && chat_selected())
+                    copy_transcript();
+                else {
+                    selected_chat = -1;
+                    clipboard_edit(focused_input(), event->key.keysym.sym);
+                }
+            }
             break;
         case SDLK_F9:
             if (!event->key.repeat) {
@@ -2418,10 +2701,12 @@ static int handle_event(SDL_Window *window, const SDL_Event *event)
         case SDLK_RIGHT:
         case SDLK_HOME:
         case SDLK_END:
+            selected_chat = -1;
             move_input(focused_input(), event->key.keysym.sym, (event->key.keysym.mod & KMOD_SHIFT) != 0);
             break;
         case SDLK_BACKSPACE:
         case SDLK_DELETE:
+            selected_chat = -1;
             delete_input(focused_input(), event->key.keysym.sym);
             break;
         case SDLK_RETURN:
@@ -2494,6 +2779,7 @@ static int change_resolution(SDL_Window *window, SDL_Renderer *renderer, SDL_Tex
     *texture = next;
     display_preset = preset;
     member_menu_nick[0] = '\0';
+    copy_menu = input_menu = 0;
     end_gesture();
     pressed_id = -1;
     for (int id = 0; id < WINDOWS; id++) {
@@ -2758,6 +3044,76 @@ static int smoke_test(SDL_Window *window, SDL_Renderer *renderer, SDL_Texture **
     forget_room(pm_id);
     raise_pane(id, 0);
     if (rooms[id].unread) return 0;
+    if (!strcmp(SDL_GetCurrentVideoDriver(), "dummy")) {
+        SDL_Rect field = composer(panes[id].rect);
+        SDL_Event edit_menu = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_RIGHT,
+                                          .x = field.x + 30, .y = field.y + 8}};
+        handle_event(window, &edit_menu);
+        if (!input_menu || !present(renderer, *texture)) return 0;
+        smoke_click(window, member_action_rect(3));
+        size_t count = rooms[id].count;
+        if (SDL_SetClipboardText("pasted en español")) return 0;
+        handle_event(window, &edit_menu);
+        smoke_click(window, member_action_rect(2));
+        if (input_menu || strcmp(drafts[id], "pasted en español") || rooms[id].count != count) return 0;
+        handle_event(window, &edit_menu);
+        smoke_click(window, member_action_rect(3));
+        handle_event(window, &edit_menu);
+        smoke_click(window, member_action_rect(0));
+        char *cut = SDL_GetClipboardText();
+        int correct_cut = cut && !strcmp(cut, "pasted en español");
+        SDL_free(cut);
+        if (!correct_cut || *drafts[id]) return 0;
+        strcpy(drafts[id], "aéz");
+        draft_positions[id] = (InputPosition){.caret = strlen(drafts[id])};
+        SDL_Rect input_box = composer(panes[id].rect);
+        int input_x = input_box.x + 24, input_y = input_box.y + 8;
+        int cell = chat_font_width(id);
+        smoke_drag(window, input_x + cell, input_y, cell, 0);
+        size_t selection_start, selection_end;
+        input_selection(&draft_positions[id], strlen(drafts[id]), &selection_start, &selection_end);
+        if (selection_start != 1 || selection_end != 3 || !present(renderer, *texture)) return 0;
+        SDL_Event mouse_copy = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_c, .keysym.mod = KMOD_CTRL}};
+        handle_event(window, &mouse_copy);
+        char *mouse_text = SDL_GetClipboardText();
+        int mouse_correct = mouse_text && !strcmp(mouse_text, "é");
+        SDL_free(mouse_text);
+        if (!mouse_correct) return 0;
+        smoke_mouse(window, SDL_MOUSEBUTTONDOWN, input_x + 2 * cell, input_y);
+        smoke_mouse(window, SDL_MOUSEBUTTONUP, input_x + 2 * cell, input_y);
+        input_selection(&draft_positions[id], strlen(drafts[id]), &selection_start, &selection_end);
+        if (selection_start != 3 || selection_end != 3) return 0;
+        SDL_Event double_text = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT,
+                                            .clicks = 2, .x = input_x + cell, .y = input_y}};
+        handle_event(window, &double_text);
+        smoke_mouse(window, SDL_MOUSEBUTTONUP, input_x + cell, input_y);
+        input_selection(&draft_positions[id], strlen(drafts[id]), &selection_start, &selection_end);
+        if (selection_start || selection_end != strlen(drafts[id]) || gesture.id >= 0) return 0;
+
+        append_line(id, "aéz");
+        append_line(id, "second");
+        SDL_Rect chat = panes[id].rect, track = track_rect(id, chat);
+        size_t rows = transcript(&rooms[id], chat_columns(id, chat), NULL);
+        int start_y = track.y + 5 + ((int)rows - 2) * chat_row_height(id);
+        int x = chat.x + 15, font = chat_font_width(id);
+        smoke_drag(window, x + font, start_y, 2 * font, chat_row_height(id));
+        if (selected_chat != id || !chat_selected()) return 0;
+        SDL_Event copy = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_c, .keysym.mod = KMOD_CTRL}};
+        handle_event(window, &copy);
+        char *value = SDL_GetClipboardText();
+        int correct = value && !strcmp(value, "éz\nsec");
+        SDL_free(value);
+        if (!correct) return 0;
+        SDL_Event context = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_RIGHT,
+                                       .x = x + font, .y = start_y}};
+        handle_event(window, &context);
+        if (!copy_menu || !present(renderer, *texture) || SDL_SetClipboardText("before")) return 0;
+        smoke_click(window, member_action_rect(0));
+        value = SDL_GetClipboardText();
+        correct = value && !strcmp(value, "éz\nsec");
+        SDL_free(value);
+        if (!correct || copy_menu) return 0;
+    }
     add_member(&rooms[id], "TestNick", '@');
     SDL_Rect panel = member_panel(panes[id].rect);
     smoke_click(window, (SDL_Rect){panel.x + 22, panel.y + 21, 40, ROW_HEIGHT});

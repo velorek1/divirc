@@ -86,3 +86,7 @@ A short chime plays for incoming messages in an unfocused channel or
 private chat, including when DivIRC is in the background. **Sound alerts**
 in the Desktop menu is on by default and remembers your choice. The
 menu’s **Exit DivIRC** item opens the quit confirmation.
+
+Drag across received or sent text in any conversation or Status to select it. Press Ctrl+C, or right-click and choose Copy.
+
+Click in an editable text field to place the caret, drag across text to select it, or double-click to select the entire field. Right-click for Cut, Copy, Paste and Select all.
