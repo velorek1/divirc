@@ -60,7 +60,7 @@ appear in the server console.
 
 ## Desktop controls
 
-The floating Desktop menu is open at launch. **Clock** shows or hides the clock. Double-click the clock to cycle through seven colors. **Reset layout** restores the original blue. Click **Desktop** in the dock
+The floating Desktop menu is open at launch. **Options** contains switches for sound alerts, message timestamps and clock visibility. Double-click the clock to cycle through seven colors. **Reset layout** restores the original blue. Click **Desktop** in the dock
 to hide or reopen it.
 
 - In text fields, use **Left** and **Right** to move the caret, or **Home**
@@ -84,9 +84,11 @@ to hide or reopen it.
 
 A short chime plays for incoming messages in an unfocused channel or
 private chat, including when DivIRC is in the background. **Sound alerts**
-in the Desktop menu is on by default and remembers your choice. The
+under Desktop > Options is on by default and remembers your choice. The
 menu’s **Exit DivIRC** item opens the quit confirmation.
 
 Drag across received or sent text in any conversation or Status to select it. Press Ctrl+C, or right-click and choose Copy.
 
 Click in an editable text field to place the caret, drag across text to select it, or double-click to select the entire field. Right-click for Cut, Copy, Paste and Select all.
+
+Click the **USERS** heading in the Channel List to sort by participant count. Click again to reverse the order. The Options window can also show or hide grey local-time timestamps at the end of channel and private messages. Timestamps are enabled by default and the setting is remembered.
